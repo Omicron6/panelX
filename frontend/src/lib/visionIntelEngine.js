@@ -5,6 +5,25 @@ const average = (values) => {
   return values.reduce((sum, v) => sum + v, 0) / values.length;
 };
 
+const median = (values) => {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+};
+
+// FaceMesh landmark indexes: 1 = nose tip, 33 / 263 = outer eye corners.
+const NOSE_TIP = 1;
+const EYE_OUTER_A = 33;
+const EYE_OUTER_B = 263;
+
+// How many face-present frames define the candidate's "looking at the screen" posture (~2.5 s at 12 fps).
+const CALIBRATION_SAMPLES = 30;
+// Head turn (nose offset from the eye midpoint, in eye-distances) that counts as fully turned away.
+const YAW_FULL_TURN = 0.3;
+// Vertical tolerance is much looser: people look down at keyboards and notes while thinking.
+const PITCH_FULL_TILT = 0.55;
+
 export function createVisionIntelEngine(options = {}) {
   const config = {
     modelAssetPath:
@@ -22,6 +41,10 @@ export function createVisionIntelEngine(options = {}) {
   let lastFrameAt = 0;
   let prevNose = null;
 
+  // Calibration of the candidate's neutral posture (relative to the eye line, so seating position does not matter).
+  const calibration = [];
+  let baseline = null;
+
   const history = [];
 
   const pushHistory = (sample) => {
@@ -33,25 +56,28 @@ export function createVisionIntelEngine(options = {}) {
 
   const buildSnapshot = () => {
     if (!history.length) {
+      // Nothing analysed yet: report "no data" rather than an alarm.
       return {
         sample_count: 0,
+        calibrated: false,
         face_count: 0,
         face_presence_ratio: 0,
-        gaze_offscreen_ratio: 1,
-        head_turn_ratio: 1,
+        gaze_offscreen_ratio: 0,
+        head_turn_ratio: 0,
         eye_contact: 0,
         attention_score: 0,
         confidence_proxy: 0,
         stress_proxy: 0,
         quality_score: 0,
-        anomaly_flags: ['no_face'],
+        anomaly_flags: [],
       };
     }
 
-    const presence = average(history.map((h) => h.facePresent ? 1 : 0));
+    const presence = average(history.map((h) => (h.facePresent ? 1 : 0)));
     const faceCountAvg = average(history.map((h) => h.faceCount));
     const gazeOffscreen = average(history.map((h) => h.gazeOffscreen));
     const headTurn = average(history.map((h) => h.headTurn));
+    const pitchTilt = average(history.map((h) => h.pitchTilt || 0));
     const jitter = average(history.map((h) => h.jitter));
 
     const eyeContact = clamp01((1 - gazeOffscreen) * presence);
@@ -59,16 +85,22 @@ export function createVisionIntelEngine(options = {}) {
     const confidenceProxy = clamp01(0.55 * eyeContact + 0.45 * (1 - jitter));
     const stressProxy = clamp01(0.65 * jitter + 0.35 * gazeOffscreen);
 
+    // Share of the last ~3 s (36 frames) in which the head was clearly turned (>= ~22 degrees from neutral).
+    const recent = history.slice(-36);
+    const turnedShare = recent.length ? recent.filter((h) => h.headTurn > 0.5 && h.facePresent).length / recent.length : 0;
+
     const anomalyFlags = [];
     if (faceCountAvg > 1.2) anomalyFlags.push('multiple_people_detected');
-    // Tightened: catch sideways glances / head turns sooner
-    if (gazeOffscreen > 0.32 || headTurn > 0.4) anomalyFlags.push('offscreen_focus_drop');
+    // Sustained sideways turn (mostly turned for ~2 of the last 3 s) or an extreme tilt averaged over the window.
+    // Never raised until the candidate's neutral posture has been calibrated.
+    if (baseline && recent.length >= 18 && (turnedShare >= 0.7 || pitchTilt > 0.9)) anomalyFlags.push('offscreen_focus_drop');
     if (presence < 0.6) anomalyFlags.push('low_face_presence');
     // Camera covered / candidate absent: almost no face detected across the window
     if (presence < 0.15) anomalyFlags.push('camera_blocked');
 
     return {
       sample_count: history.length,
+      calibrated: Boolean(baseline),
       face_count: Number(faceCountAvg.toFixed(2)),
       face_presence_ratio: Number(presence.toFixed(3)),
       gaze_offscreen_ratio: Number(gazeOffscreen.toFixed(3)),
@@ -90,39 +122,54 @@ export function createVisionIntelEngine(options = {}) {
         faceCount: 0,
         gazeOffscreen: 1,
         headTurn: 1,
+        pitchTilt: 1,
         jitter: 0.6,
       };
     }
 
     const face = faceLandmarks[0];
-    const nose = face[1] || face[4] || face[0];
-    if (!nose) {
-      return {
-        facePresent: true,
-        faceCount: faceLandmarks.length,
-        gazeOffscreen: 0.7,
-        headTurn: 0.6,
-        jitter: 0.5,
-      };
-    }
-
-    const dx = Math.abs(nose.x - 0.5);
-    const dy = Math.abs(nose.y - 0.5);
-    const gazeOffscreen = clamp01(dx * 1.9 + dy * 0.8);
-    const headTurn = clamp01(dx * 2.1);
+    const nose = face[NOSE_TIP];
+    const eyeA = face[EYE_OUTER_A];
+    const eyeB = face[EYE_OUTER_B];
 
     let jitter = 0;
-    if (prevNose) {
+    if (nose && prevNose) {
       const move = Math.hypot(nose.x - prevNose.x, nose.y - prevNose.y);
       jitter = clamp01(move * 20);
     }
-    prevNose = { x: nose.x, y: nose.y };
+    prevNose = nose ? { x: nose.x, y: nose.y } : null;
+
+    if (!nose || !eyeA || !eyeB) {
+      // Face found but pose landmarks missing: do not guess a penalty.
+      return { facePresent: true, faceCount: faceLandmarks.length, gazeOffscreen: 0, headTurn: 0, pitchTilt: 0, jitter };
+    }
+
+    // Pose relative to the eye line, in eye-distances: independent of where the candidate sits in the frame.
+    const eyeDistance = Math.hypot(eyeB.x - eyeA.x, eyeB.y - eyeA.y) || 1e-6;
+    const yaw = (nose.x - (eyeA.x + eyeB.x) / 2) / eyeDistance;
+    const pitch = (nose.y - (eyeA.y + eyeB.y) / 2) / eyeDistance;
+
+    if (!baseline) {
+      calibration.push({ yaw, pitch });
+      if (calibration.length >= CALIBRATION_SAMPLES) {
+        baseline = {
+          yaw: median(calibration.map((s) => s.yaw)),
+          pitch: median(calibration.map((s) => s.pitch)),
+        };
+      }
+      return { facePresent: true, faceCount: faceLandmarks.length, gazeOffscreen: 0, headTurn: 0, pitchTilt: 0, jitter };
+    }
+
+    const headTurn = clamp01(Math.abs(yaw - baseline.yaw) / YAW_FULL_TURN);
+    const pitchTilt = clamp01(Math.abs(pitch - baseline.pitch) / PITCH_FULL_TILT);
+    const gazeOffscreen = clamp01(0.8 * headTurn + 0.2 * pitchTilt);
 
     return {
       facePresent: true,
       faceCount: faceLandmarks.length,
       gazeOffscreen,
       headTurn,
+      pitchTilt,
       jitter,
     };
   };
@@ -156,14 +203,22 @@ export function createVisionIntelEngine(options = {}) {
         'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm'
       );
 
-      faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: config.modelAssetPath,
-          delegate: 'GPU',
-        },
-        runningMode: 'VIDEO',
-        numFaces: config.maxFaces,
-      });
+      const create = (delegate) =>
+        FaceLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: config.modelAssetPath,
+            delegate,
+          },
+          runningMode: 'VIDEO',
+          numFaces: config.maxFaces,
+        });
+
+      try {
+        faceLandmarker = await create('GPU');
+      } catch (gpuError) {
+        console.warn('[Vision] GPU delegate failed, falling back to CPU:', gpuError);
+        faceLandmarker = await create('CPU');
+      }
     },
 
     start(videoElement) {
@@ -191,6 +246,8 @@ export function createVisionIntelEngine(options = {}) {
       }
       faceLandmarker = null;
       prevNose = null;
+      baseline = null;
+      calibration.length = 0;
       history.length = 0;
     },
   };

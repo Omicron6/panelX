@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import { Briefcase, Target, Clock, Zap, Building2, FileText, ListChecks, Loader2, Upload } from 'lucide-react';
+import { apiFetch } from '@/lib/api';
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
@@ -33,10 +34,20 @@ const CreateSession = () => {
   const [isCreatingSession, setIsCreatingSession] = useState(false);
   const [selectedPdfName, setSelectedPdfName] = useState('');
 
-  const normalizedSkills = useMemo(
-    () => formData.skills.split(',').map((item) => item.trim()).filter(Boolean),
-    [formData.skills],
-  );
+  // Accepts commas, semicolons, new lines, bullets, and "- a - b" blobs pasted on one line.
+  const normalizedSkills = useMemo(() => {
+    const seen = new Set();
+    const result = [];
+    formData.skills.split(/[\n\r;,•·●▪]+|\s[-–—]\s/).forEach((part) => {
+      const item = part.replace(/^[\s\-–—*•·●▪:.]+|[\s\-–—*•·●▪:.]+$/g, '');
+      const key = item.toLowerCase();
+      if (item && !seen.has(key) && result.length < 20) {
+        seen.add(key);
+        result.push(item.length > 60 ? `${item.slice(0, 59).trim()}…` : item);
+      }
+    });
+    return result;
+  }, [formData.skills]);
 
   const buildJobDescription = () => {
     const trimmed = formData.jobDescription.trim();
@@ -57,10 +68,15 @@ const CreateSession = () => {
 
     return {
       job_description: description,
+      job_role: formData.jobRole.trim(),
       required_skills: normalizedSkills,
       interview_type: formData.interviewType,
       company_type: formData.companyType,
       candidate_resume: 'Pending candidate resume',
+      // Session settings: the interview page reads these back from the session.
+      question_count: Number(formData.questionCount) || 5,
+      duration_minutes: Number(formData.duration) || 30,
+      difficulty: DIFFICULTY_MAP[formData.difficulty] || 'medium',
     };
   };
 
@@ -73,7 +89,7 @@ const CreateSession = () => {
       const payload = buildPayload();
       setIsPreviewLoading(true);
 
-      const response = await fetch(`${apiRoot}/interview/preview`, {
+      const response = await apiFetch(`${apiRoot}/interview/preview`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -107,7 +123,7 @@ const CreateSession = () => {
       const payload = buildPayload();
       setIsCreatingSession(true);
 
-      const startResponse = await fetch(`${apiRoot}/interview/start`, {
+      const startResponse = await apiFetch(`${apiRoot}/interview/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -122,7 +138,7 @@ const CreateSession = () => {
       // Pre-generate interviewer-selected question count so all generated questions are visible in admin.
       const generationCount = Number(formData.questionCount);
       for (let i = 0; i < generationCount; i += 1) {
-        await fetch(`${apiRoot}/interview/question`, {
+        const questionResponse = await apiFetch(`${apiRoot}/interview/question`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -131,6 +147,9 @@ const CreateSession = () => {
             question_type: formData.interviewType,
           }),
         });
+        // Sample questions are only for the admin's overview (candidates get fresh live questions),
+        // so if the AI is unavailable stop here instead of retrying every remaining question.
+        if (!questionResponse.ok) break;
       }
 
       navigate(`/admin/generated-questions?session=${encodeURIComponent(startData.session_id)}`);

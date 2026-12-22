@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import { Award, TrendingUp, Clock, Calendar, Play, Loader } from 'lucide-react';
+import { apiFetch } from '@/lib/api';
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
@@ -13,7 +14,7 @@ const CandidateDashboard = () => {
   useEffect(() => {
     const fetchSessions = async () => {
       try {
-        const res = await fetch(`${apiRoot}/interview/sessions?limit=20`);
+        const res = await apiFetch(`${apiRoot}/interview/sessions?limit=20`);
         if (res.ok) {
           const data = await res.json();
           setSessions(data.sessions || []);
@@ -27,9 +28,10 @@ const CandidateDashboard = () => {
     fetchSessions();
   }, []);
 
-  // Split into available (not completed) and completed
-  const available = sessions.filter((s) => s.status !== 'completed');
-  const completed = sessions.filter((s) => s.status === 'completed');
+  // Only in-progress sessions can still be taken; everything else (completed, terminated, ended early) is finished
+  const isOpen = (s) => (s.status || 'in_progress') === 'in_progress';
+  const available = sessions.filter(isOpen);
+  const completed = sessions.filter((s) => !isOpen(s));
 
   const stats = [
     { label: 'Available Interviews', value: String(available.length), icon: Calendar, color: 'from-purple-600 to-purple-400' },
@@ -161,7 +163,7 @@ const CandidateDashboard = () => {
               >
                 <div>
                   <h3 className="text-white font-bold mb-1">{roleOf(session)}</h3>
-                  <p className="text-gray-400 text-sm">Completed • {(session.evaluations || []).length} questions answered</p>
+                  <p className="text-gray-400 text-sm">{session.status === 'terminated' ? 'Ended early (proctoring)' : session.status === 'incomplete' ? 'Ended early' : 'Completed'} • {(session.evaluations || []).length} questions answered</p>
                 </div>
                 <div className="flex items-center space-x-2 text-purple-400 text-sm font-medium">
                   <TrendingUp className="w-4 h-4" />

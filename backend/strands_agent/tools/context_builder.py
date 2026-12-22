@@ -1,9 +1,10 @@
-"""
+﻿"""
 Tool: Context Builder
 Analyzes job description and candidate resume to build interview context
 """
 
 import logging
+import re
 import requests
 import boto3
 from typing import Dict, List
@@ -15,6 +16,15 @@ from ..config import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class LLMUnavailableError(RuntimeError):
+    """The AI provider(s) failed, or returned output we could not use.
+
+    Callers must surface this to the client (HTTP 502) instead of substituting
+    canned questions or made-up scores.
+    """
+
 
 def call_llm(prompt: str, max_tokens: int = MAX_TOKENS, temperature: float = TEMPERATURE) -> str:
     """Generate text with a selected provider, or fail over in auto mode."""
@@ -90,41 +100,119 @@ def call_llm(prompt: str, max_tokens: int = MAX_TOKENS, temperature: float = TEM
             logger.warning("LLM provider %s failed: %s", provider, exc)
             errors.append(f"{provider} failed: {exc}")
 
-    raise RuntimeError("All configured LLM providers failed: " + "; ".join(errors))
+    raise LLMUnavailableError("All configured LLM providers failed: " + "; ".join(errors))
 
 
 call_requesty = call_llm  # Backward-compatible alias for older imports.
+
+
+_HEADING_LINES = {
+    "job description", "description", "about the role", "about the job", "about us",
+    "responsibilities", "requirements", "qualifications", "overview", "job summary", "summary",
+}
+
+
+def normalize_skills(skills, limit: int = 20, max_len: int = 60) -> List[str]:
+    """Turn whatever the admin typed into a clean list of short skill names.
+
+    Handles comma/semicolon/newline separated lists, bullet characters, and
+    "- a - b - c" blobs that were pasted on one line.
+    """
+    if isinstance(skills, str):
+        skills = [skills]
+    result: List[str] = []
+    seen = set()
+    for raw in skills or []:
+        if not raw:
+            continue
+        for part in re.split(r"[\n\r;,•·●▪]+|\s[-–—]\s|^\s*[-–—*]\s+", str(raw)):
+            item = part.strip(" \t-–—*•·●▪:.")
+            if not item:
+                continue
+            if len(item) > max_len:
+                item = item[: max_len - 1].rstrip() + "…"
+            key = item.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(item)
+            if len(result) >= limit:
+                return result
+    return result
+
+
+def derive_role(job_role: str, job_description: str, max_len: int = 120) -> str:
+    """Pick a short role title. Prefer the explicit role, then a 'Role:' line,
+    then the first non-heading line of the description (never the whole JD)."""
+    explicit = (job_role or "").strip()
+    if explicit:
+        return explicit[:max_len]
+    text = job_description or ""
+    match = re.search(r"(?im)^\s*(?:role|position|job\s*title|title)\s*[:\-–]\s*(.+?)\s*$", text)
+    if match:
+        return match.group(1).strip()[:max_len]
+    for line in text.splitlines():
+        cleaned = line.strip(" \t-–—*•#:")
+        if cleaned and cleaned.lower() not in _HEADING_LINES:
+            return cleaned if len(cleaned) <= max_len else cleaned[: max_len - 1].rstrip() + "…"
+    return "the role"
+
+
+_SECTION_RE = re.compile(
+    r"(?im)^[\s*#>\-]*(strengths?|gaps?|focus(?:\s*areas?)?)\s*[:\-–]\s*\**\s*(.*)$"
+)
+
+
+def _split_items(text: str) -> List[str]:
+    text = re.sub(r"[\[\]*_`]", "", text or "")
+    return [p.strip(" \t-–—•.") for p in re.split(r"[;,]", text) if p.strip(" \t-–—•.")]
+
+
+def _parse_analysis(analysis: str) -> Dict[str, List[str]]:
+    """Parse STRENGTHS/GAPS/FOCUS from either inline lists or bullet lists."""
+    sections: Dict[str, List[str]] = {"strengths": [], "gaps": [], "focus": []}
+    current = None
+    for line in (analysis or "").splitlines():
+        heading = _SECTION_RE.match(line)
+        if heading:
+            name = heading.group(1).lower()
+            current = "strengths" if name.startswith("strength") else "gaps" if name.startswith("gap") else "focus"
+            sections[current] = _split_items(heading.group(2))
+            continue
+        if re.match(r"(?i)^[\s*#>\-]*company\s*fit", line):
+            current = None
+            continue
+        bullet = re.match(r"^\s*(?:[-*•]|\d+[.)])\s+(.*\S)\s*$", line)
+        if current and bullet:
+            sections[current].extend(_split_items(bullet.group(1)) if "," in bullet.group(1) else [bullet.group(1).strip(" .")])
+    return sections
+
 
 def build_context(
     job_description: str,
     required_skills: List[str],
     candidate_resume: str,
     interview_type: str = "technical",
-    company_type: str = "startup"
+    company_type: str = "startup",
+    job_role: str = ""
 ) -> Dict:
     """
     Analyzes candidate against job requirements and builds interview context.
-    
-    Args:
-        job_description: Full job description
-        required_skills: List of required skills
-        candidate_resume: Candidate's resume text
-        interview_type: Type of interview (technical/behavioral/mixed)
-        company_type: Company type (mnc/startup)
-    
-    Returns:
-        Context dictionary with analysis
+
+    Raises LLMUnavailableError if the AI provider fails (no minimal fake context).
     """
-    
     logger.info("Building interview context...")
-    
+
+    skills = normalize_skills(required_skills)
+    role = derive_role(job_role, job_description)
+
     prompt = f"""You are an expert HR analyst. Analyze this candidate for the job.
 
 JOB DESCRIPTION:
 {job_description}
 
 REQUIRED SKILLS:
-{', '.join(required_skills)}
+{', '.join(skills)}
 
 CANDIDATE RESUME:
 {candidate_resume}
@@ -139,59 +227,26 @@ Analyze and provide:
 4. COMPANY FIT: One short line describing how to tailor for {company_type}
 
 Keep response concise and actionable. Format as:
-STRENGTHS: [list]
-GAPS: [list]
-FOCUS: [key areas to explore]"""
+STRENGTHS: [comma separated list]
+GAPS: [comma separated list]
+FOCUS: [comma separated key areas to explore]"""
 
-    try:
-        analysis = call_requesty(prompt, max_tokens=768, temperature=0.5)
-        
-        # Parse the analysis
-        strengths = []
-        gaps = []
-        focus_areas = []
-        
-        for line in analysis.split('\n'):
-            line = line.strip()
-            if 'STRENGTH' in line.upper() and ':' in line:
-                strengths_text = line.split(':', 1)[1].strip()
-                strengths = [s.strip() for s in strengths_text.split(',') if s.strip()]
-            elif 'GAP' in line.upper() and ':' in line:
-                gaps_text = line.split(':', 1)[1].strip()
-                gaps = [g.strip() for g in gaps_text.split(',') if g.strip()]
-            elif 'FOCUS' in line.upper() and ':' in line:
-                focus_text = line.split(':', 1)[1].strip()
-                focus_areas = [f.strip() for f in focus_text.split(',') if f.strip()]
-        
-        # Build context dictionary
-        context = {
-            "role": job_description.split('\n')[0] if '\n' in job_description else job_description,
-            "skills_required": required_skills,
-            "candidate_strengths": strengths[:5],
-            "candidate_gaps": gaps[:5],
-            "focus_areas": focus_areas[:3],
-            "interview_type": interview_type,
-            "company_type": company_type,
-            "job_description": job_description,
-            "candidate_resume": candidate_resume,
-            "analysis": analysis,
-            "created_at": datetime.utcnow().isoformat()
-        }
-        
-        logger.info(f"Context built: {len(strengths)} strengths, {len(gaps)} gaps")
-        return context
-        
-    except Exception as e:
-        logger.error(f"Error building context: {e}")
-        # Return minimal context on error
-        return {
-            "role": job_description[:100],
-            "skills_required": required_skills,
-            "candidate_strengths": [],
-            "candidate_gaps": required_skills,
-            "focus_areas": ["General assessment"],
-            "interview_type": interview_type,
-            "company_type": company_type,
-            "error": str(e),
-            "created_at": datetime.utcnow().isoformat()
-        }
+    analysis = call_requesty(prompt, max_tokens=768, temperature=0.5)
+    parsed = _parse_analysis(analysis)
+
+    context = {
+        "role": role,
+        "skills_required": skills,
+        "candidate_strengths": parsed["strengths"][:5],
+        "candidate_gaps": parsed["gaps"][:5],
+        "focus_areas": parsed["focus"][:3],
+        "interview_type": interview_type,
+        "company_type": company_type,
+        "job_description": job_description,
+        "candidate_resume": candidate_resume,
+        "analysis": analysis,
+        "created_at": datetime.utcnow().isoformat()
+    }
+
+    logger.info(f"Context built: {len(parsed['strengths'])} strengths, {len(parsed['gaps'])} gaps")
+    return context

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useLocation, Outlet, useNavigate } from 'react-router-dom';
+import { Link, useLocation, Outlet, useNavigate, Navigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { LayoutDashboard, Plus, FolderOpen, BarChart3, ListChecks, LogOut, Menu, X } from 'lucide-react';
 
@@ -7,6 +7,10 @@ const AdminLayout = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  if (!localStorage.getItem('auth_token') || localStorage.getItem('user_type') !== 'admin') {
+    return <Navigate to="/login" replace />;
+  }
 
   const navigation = [
     { name: 'Dashboard', path: '/admin/dashboard', icon: LayoutDashboard },

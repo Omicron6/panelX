@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Link, useLocation } from 'react-router-dom';
 import { Award, TrendingUp, ThumbsUp, AlertCircle, ArrowRight, Loader } from 'lucide-react';
+import { apiFetch } from '@/lib/api';
 
 const CandidateResults = () => {
   const location = useLocation();
@@ -25,7 +26,7 @@ const CandidateResults = () => {
         const apiBase = process.env.REACT_APP_API_URL || 'http://localhost:8001';
         const apiRoot = apiBase.replace(/\/$/, '') + '/api';
         
-        const response = await fetch(`${apiRoot}/interview/results/${sessionId}`, {
+        const response = await apiFetch(`${apiRoot}/interview/results/${sessionId}`, {
           headers: { 'Content-Type': 'application/json' }
         });
 
@@ -76,21 +77,26 @@ const CandidateResults = () => {
   }
 
   const data = sessionData;
-  const overallScore = data.overall_score || 0;
-  const technicalScore = data.technical_score || 0;
-  const behavioralScore = data.behavioral_score || 0;
+  // Scores are on a 0-10 scale. Missing data arrives as null and is shown as a dash, never invented.
+  const show = (value) => (typeof value === 'number' ? value : '—');
+  const overallScore = show(data.overall_score);
+  const technicalScore = show(data.technical_score);
+  const behavioralScore = show(data.behavioral_score);
+  const endedEarly = wasTerminated || data.disqualified || data.status === 'terminated';
+  const unfinished = data.status === 'incomplete';
 
   const getPerformanceLabel = (score) => {
-    if (score >= 80) return 'Excellent Performance!';
-    if (score >= 60) return 'Good Performance';
-    if (score >= 40) return 'Average Performance';
+    if (typeof score !== 'number') return 'No Score Available';
+    if (score >= 8) return 'Excellent Performance!';
+    if (score >= 6) return 'Good Performance';
+    if (score >= 4) return 'Average Performance';
     if (score > 0) return 'Needs Improvement';
     return 'No Score Available';
   };
 
   return (
     <div className="max-w-4xl mx-auto space-y-8" data-testid="results-page">
-      {wasTerminated && (
+      {endedEarly && (
         <motion.div
           initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
@@ -116,9 +122,9 @@ const CandidateResults = () => {
           <Award className="w-10 h-10 text-white" />
         </div>
         <h1 className="text-4xl font-bold text-white mb-2" style={{ fontFamily: 'Bebas Neue' }}>
-          Interview Complete!
+          {endedEarly ? 'Interview Ended' : unfinished ? 'Interview Ended Early' : 'Interview Complete!'}
         </h1>
-        <p className="text-gray-400">Here's how you performed</p>
+        <p className="text-gray-400">{overallScore === '—' ? 'No scores were recorded for this interview' : "Here's how you performed (scores out of 10)"}</p>
       </motion.div>
 
       {/* Overall Score */}

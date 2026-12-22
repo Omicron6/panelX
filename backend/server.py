@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 # Import modular Strands agent
 from strands_agent import get_agent, get_agent_info
+from strands_agent.tools.context_builder import LLMUnavailableError, normalize_skills
 from strands_agent.tools.speech_analyzer import get_speech_analyzer
 
 logger.info("✅ Using Modular Strands Interview Agent")
@@ -80,6 +81,14 @@ app.add_middleware(
 # PYDANTIC MODELS
 # ====================
 
+def _clean_skill_list(skills: List[str]) -> List[str]:
+    """Split pasted blobs ("- a - b, c") into short skills; keep at most 20."""
+    normalized = normalize_skills(skills, limit=20)
+    if not normalized:
+        raise ValueError("required_skills must contain at least one skill")
+    return normalized
+
+
 class InterviewStartRequest(BaseModel):
     """Request to start a new interview"""
     job_description: str
@@ -88,6 +97,11 @@ class InterviewStartRequest(BaseModel):
     interview_type: str = "technical"
     company_type: str = "startup"
     candidate_name: Optional[str] = None
+    # Optional session settings (the interview page reads these back from the session)
+    job_role: Optional[str] = Field(default=None, max_length=120)
+    question_count: int = Field(default=5, ge=1, le=20)
+    duration_minutes: int = Field(default=30, ge=5, le=180)
+    difficulty: str = "easy"
 
     @field_validator("job_description")
     @classmethod
@@ -100,11 +114,14 @@ class InterviewStartRequest(BaseModel):
     @field_validator("required_skills")
     @classmethod
     def validate_required_skills(cls, skills: List[str]) -> List[str]:
-        normalized = [skill.strip() for skill in skills if skill and skill.strip()]
-        if not normalized:
-            raise ValueError("required_skills must contain at least one skill")
-        if len(normalized) > 20:
-            raise ValueError("required_skills cannot exceed 20 items")
+        return _clean_skill_list(skills)
+
+    @field_validator("difficulty")
+    @classmethod
+    def validate_difficulty(cls, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        if normalized not in {"easy", "medium", "hard"}:
+            raise ValueError("difficulty must be easy, medium or hard")
         return normalized
 
     @field_validator("company_type")
@@ -125,6 +142,7 @@ class InterviewPreviewRequest(BaseModel):
     question_count: int = Field(default=5, ge=1, le=20)
     difficulty: str = "medium"
     candidate_resume: Optional[str] = "Not provided yet"
+    job_role: Optional[str] = Field(default=None, max_length=120)
 
     @field_validator("job_description")
     @classmethod
@@ -137,12 +155,7 @@ class InterviewPreviewRequest(BaseModel):
     @field_validator("required_skills")
     @classmethod
     def validate_required_skills(cls, skills: List[str]) -> List[str]:
-        normalized = [skill.strip() for skill in skills if skill and skill.strip()]
-        if not normalized:
-            raise ValueError("required_skills must contain at least one skill")
-        if len(normalized) > 20:
-            raise ValueError("required_skills cannot exceed 20 items")
-        return normalized
+        return _clean_skill_list(skills)
 
     @field_validator("company_type")
     @classmethod
@@ -165,7 +178,7 @@ class AnswerSubmission(BaseModel):
     """Candidate's answer submission"""
     session_id: str
     question_id: str
-    answer_text: str
+    answer_text: str = Field(max_length=8000)
     audio_base64: Optional[str] = None
 
 
@@ -181,6 +194,7 @@ class DecisionRequest(BaseModel):
     """Request to make final decision"""
     session_id: str
     terminated: bool = False
+    completed: bool = True
     termination_reason: Optional[str] = None
     violation_count: Optional[int] = 0
 
@@ -209,7 +223,8 @@ class InterviewSession(BaseModel):
     evaluations: List[Dict[str, Any]] = []
     behavior_analysis: Optional[Dict[str, Any]] = None
     final_decision: Optional[Dict[str, Any]] = None
-    status: str = "in_progress"  # in_progress, completed, cancelled
+    settings: Dict[str, Any] = {}  # question_count, duration_minutes, difficulty
+    status: str = "in_progress"  # in_progress, completed, terminated, incomplete
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -255,53 +270,199 @@ async def agent_info():
     return get_agent_info()
 
 
+# ====================
+# SESSION HELPERS
+# ====================
+
+LLM_UNAVAILABLE_MESSAGE = "The AI service is temporarily unavailable. Please try again in a moment."
+_VALID_DIFFICULTIES = {"easy", "medium", "hard"}
+_answers_in_flight: set = set()  # (session_id, question_id) currently being evaluated
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _ai_unavailable(exc: Exception) -> HTTPException:
+    """Map an AI failure to a clear 502 (never to canned content or a fake score)."""
+    logger.error(f"AI unavailable: {exc}")
+    return HTTPException(status_code=502, detail=LLM_UNAVAILABLE_MESSAGE)
+
+
+async def _load_session(session_id: str) -> Dict[str, Any]:
+    session_doc = await sessions_collection.find_one({"id": session_id})
+    if not session_doc:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session_doc
+
+
+def _ensure_active(session_doc: Dict[str, Any]) -> None:
+    """Completed, terminated and ended-early interviews are read-only."""
+    status = session_doc.get("status") or "in_progress"
+    if status != "in_progress":
+        raise HTTPException(
+            status_code=409,
+            detail=f"This interview is already {status} and can no longer be changed.",
+        )
+
+
+def _question_text(question: Dict[str, Any]) -> str:
+    return question.get("text") or question.get("question") or ""
+
+
+async def _generate_for_session(
+    session_id: str,
+    difficulty: Optional[str],
+    question_type: Optional[str],
+    candidate_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate and store the next question. All state comes from MongoDB."""
+    session_doc = await _load_session(session_id)
+    _ensure_active(session_doc)
+
+    # Persist the candidate's entered name as soon as they join, even if AI generation fails.
+    if candidate_name and candidate_name.strip():
+        await sessions_collection.update_one(
+            {"id": session_id, "status": "in_progress"},
+            {"$set": {
+                "candidate_name": candidate_name.strip(),
+                "candidate_name_source": "candidate",
+                "updated_at": _now(),
+            }},
+        )
+
+    context = session_doc.get("context") or {}
+    if not context.get("skills_required"):
+        raise HTTPException(status_code=409, detail="This session has no interview context.")
+
+    difficulty = (difficulty or "medium").lower()
+    if difficulty not in _VALID_DIFFICULTIES:
+        difficulty = "medium"
+
+    asked = [_question_text(q) for q in (session_doc.get("questions") or []) if isinstance(q, dict)]
+    evaluations = session_doc.get("evaluations") or []
+
+    try:
+        question = await asyncio.to_thread(
+            get_agent().generate_question,
+            context=context,
+            difficulty=difficulty,
+            question_type=question_type or "technical",
+            session_id=session_id,
+            previous_evaluations=evaluations,
+            asked_questions=asked,
+        )
+    except LLMUnavailableError as exc:
+        raise _ai_unavailable(exc)
+
+    result = await sessions_collection.update_one(
+        {"id": session_id, "status": "in_progress"},
+        {"$push": {"questions": question}, "$set": {"updated_at": _now()}},
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=409, detail="This interview has already ended.")
+    logger.info(f"Question generated: {question['id']}")
+    return question
+
+
+async def _evaluate_for_session(session_id: str, question_id: str, answer_text: str) -> Dict[str, Any]:
+    """Score one answer exactly once. All state comes from MongoDB."""
+    session_doc = await _load_session(session_id)
+    _ensure_active(session_doc)
+
+    question = next(
+        (q for q in (session_doc.get("questions") or []) if isinstance(q, dict) and q.get("id") == question_id),
+        None,
+    )
+    if not question:
+        raise HTTPException(status_code=404, detail="Question not found")
+
+    if any(e.get("question_id") == question_id for e in (session_doc.get("evaluations") or [])):
+        raise HTTPException(status_code=409, detail="This question has already been answered.")
+
+    key = (session_id, question_id)
+    if key in _answers_in_flight:
+        raise HTTPException(status_code=409, detail="This answer is already being evaluated.")
+    _answers_in_flight.add(key)
+    try:
+        try:
+            evaluation = await asyncio.to_thread(
+                get_agent().evaluate_answer,
+                question=question,
+                answer=answer_text,
+                context=session_doc.get("context") or {},
+                session_id=session_id,
+            )
+        except LLMUnavailableError as exc:
+            raise _ai_unavailable(exc)
+
+        # Atomic: only stored if the interview is still open and this question has no score yet.
+        result = await sessions_collection.update_one(
+            {"id": session_id, "status": "in_progress", "evaluations.question_id": {"$ne": question_id}},
+            {"$push": {"evaluations": evaluation}, "$set": {"updated_at": _now()}},
+        )
+        if result.matched_count == 0:
+            raise HTTPException(status_code=409, detail="This question was already answered or the interview has ended.")
+        logger.info(f"Answer evaluated: {evaluation['score']}/10")
+        return evaluation
+    finally:
+        _answers_in_flight.discard(key)
+
+
+# ====================
+# INTERVIEW ENDPOINTS
+# ====================
+
 @api_router.post("/interview/start")
 async def start_interview(request: InterviewStartRequest):
     """Start a new interview session with autonomous agent"""
     try:
         logger.info(f"Starting interview: {request.job_description[:50]}")
-        
-        # Create session first
+
         session = InterviewSession(
             candidate_name=request.candidate_name,
-            context={}  # Will be filled by agent
+            context={},  # Will be filled by agent
+            settings={
+                "question_count": request.question_count,
+                "duration_minutes": request.duration_minutes,
+                "difficulty": request.difficulty,
+            },
         )
-        # Get autonomous agent
-        agent = get_agent()
-        
-        # Agent builds context
-        context = agent.build_context(
+
+        context = await asyncio.to_thread(
+            get_agent().build_context,
             job_description=request.job_description,
             required_skills=request.required_skills,
             candidate_resume=request.candidate_resume,
             interview_type=request.interview_type,
             company_type=request.company_type,
-            session_id=session.id
+            session_id=session.id,
+            job_role=request.job_role or "",
         )
-        
-        # Update session with context
         session.context = context
-        
-        # Save to database
+
         session_dict = session.model_dump()
         if request.candidate_name:
             session_dict["candidate_name_source"] = "candidate"
         session_dict['created_at'] = session_dict['created_at'].isoformat()
         session_dict['updated_at'] = session_dict['updated_at'].isoformat()
-        
+
         await sessions_collection.insert_one(session_dict)
-        
         logger.info(f"Session created: {session.id}")
-        
+
         return {
             "session_id": session.id,
             "context": context,
+            "settings": session.settings,
             "status": "ready",
             "message": "Modular Strands agent ready. Questions generated in real-time.",
             "agent_type": "Strands Modular Agent",
             "company_type": request.company_type
         }
-        
+    except HTTPException:
+        raise
+    except LLMUnavailableError as exc:
+        raise _ai_unavailable(exc)
     except Exception as e:
         logger.error(f"Error starting interview: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -321,23 +482,30 @@ async def preview_questions(request: InterviewPreviewRequest):
         preview_session_id = f"preview-{uuid.uuid4()}"
         agent = get_agent()
 
-        preview_context = agent.build_context(
+        preview_context = await asyncio.to_thread(
+            agent.build_context,
             job_description=request.job_description,
             required_skills=request.required_skills,
             candidate_resume=request.candidate_resume or "Not provided yet",
             interview_type=normalized_type,
             company_type=request.company_type,
-            session_id=preview_session_id
+            session_id=preview_session_id,
+            job_role=request.job_role or "",
         )
 
         generated_questions: List[Dict[str, Any]] = []
+        asked: List[str] = []
         for _ in range(request.question_count):
-            generated = agent.generate_question(
+            generated = await asyncio.to_thread(
+                agent.generate_question,
+                context=preview_context,
                 difficulty=request.difficulty,
                 question_type=normalized_type,
-                session_id=preview_session_id
+                session_id=preview_session_id,
+                asked_questions=asked,
             )
             generated_questions.append(generated)
+            asked.append(_question_text(generated))
 
         return {
             "status": "ok",
@@ -352,6 +520,10 @@ async def preview_questions(request: InterviewPreviewRequest):
                 "candidate_gaps": preview_context.get("candidate_gaps", []),
             }
         }
+    except HTTPException:
+        raise
+    except LLMUnavailableError as exc:
+        raise _ai_unavailable(exc)
     except Exception as e:
         logger.error(f"Error generating preview questions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -362,50 +534,12 @@ async def generate_question(request: QuestionRequest):
     """Generate next question using autonomous agent"""
     try:
         logger.info(f"Generating question for session: {request.session_id}")
-        
-        # Get session
-        session_doc = await sessions_collection.find_one({"id": request.session_id})
-        if not session_doc:
-            raise HTTPException(status_code=404, detail="Session not found")
-
-        # Persist the candidate's entered name as soon as they join, even if AI generation fails.
-        if request.candidate_name and request.candidate_name.strip():
-            await sessions_collection.update_one(
-                {"id": request.session_id},
-                {"$set": {
-                    "candidate_name": request.candidate_name.strip(),
-                    "candidate_name_source": "candidate",
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }}
-            )
-        
-        # Get autonomous agent
-        agent = get_agent()
-        
-        # Agent generates question
-        question = agent.generate_question(
-            difficulty=request.difficulty,
-            question_type=request.question_type,
-            session_id=request.session_id
+        question = await _generate_for_session(
+            request.session_id, request.difficulty, request.question_type, request.candidate_name
         )
-        
-        # Update session
-        update_fields = {"updated_at": datetime.now(timezone.utc).isoformat()}
-        await sessions_collection.update_one(
-            {"id": request.session_id},
-            {
-                "$push": {"questions": question},
-                "$set": update_fields
-            }
-        )
-        
-        logger.info(f"Question generated: {question['id']}")
-        
-        return {
-            "question": question,
-            "session_id": request.session_id
-        }
-        
+        return {"question": question, "session_id": request.session_id}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error generating question: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -413,50 +547,13 @@ async def generate_question(request: QuestionRequest):
 
 @api_router.post("/interview/answer")
 async def submit_answer(answer: AnswerSubmission):
-    """Submit and evaluate answer using autonomous agent"""
+    """Submit and evaluate answer using autonomous agent (each question is scored once)"""
     try:
         logger.info(f"Evaluating answer for session: {answer.session_id}")
-        
-        # Get session
-        session_doc = await sessions_collection.find_one({"id": answer.session_id})
-        if not session_doc:
-            raise HTTPException(status_code=404, detail="Session not found")
-        
-        # Find question
-        questions = session_doc.get('questions', [])
-        question = next((q for q in questions if q['id'] == answer.question_id), None)
-        if not question:
-            raise HTTPException(status_code=404, detail="Question not found")
-        
-        context = session_doc.get('context', {})
-        
-        # Get autonomous agent
-        agent = get_agent()
-        
-        # Agent evaluates answer
-        evaluation = agent.evaluate_answer(
-            question=question,
-            answer=answer.answer_text,
-            context=context,
-            session_id=answer.session_id
-        )
-        
-        # Update session
-        await sessions_collection.update_one(
-            {"id": answer.session_id},
-            {
-                "$push": {"evaluations": evaluation},
-                "$set": {"updated_at": datetime.now(timezone.utc).isoformat()}
-            }
-        )
-        
-        logger.info(f"Answer evaluated: {evaluation['score']}/10")
-        
-        return {
-            "evaluation": evaluation,
-            "session_id": answer.session_id
-        }
-        
+        evaluation = await _evaluate_for_session(answer.session_id, answer.question_id, answer.answer_text)
+        return {"evaluation": evaluation, "session_id": answer.session_id}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error evaluating answer: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -468,6 +565,9 @@ async def analyze_behavior(metrics: BehaviorMetrics):
     try:
         logger.info(f"Analyzing behavior for session: {metrics.session_id}")
 
+        session_doc = await _load_session(metrics.session_id)
+        _ensure_active(session_doc)
+
         # Mirror behavior payload to intel capture file for calibration review.
         await append_intel_packet(
             {
@@ -478,40 +578,22 @@ async def analyze_behavior(metrics: BehaviorMetrics):
             },
             source="rest_behavior"
         )
-        
-        # Get session
-        session_doc = await sessions_collection.find_one({"id": metrics.session_id})
-        if not session_doc:
-            raise HTTPException(status_code=404, detail="Session not found")
-        
-        # Get autonomous agent
-        agent = get_agent()
-        
-        # Agent analyzes behavior
-        analysis = agent.analyze_behavior(
+
+        analysis = get_agent().analyze_behavior(
             eye_contact=metrics.eye_contact,
             attention_score=metrics.attention_score,
             session_id=metrics.session_id
         )
-        
-        # Update session
+
         await sessions_collection.update_one(
-            {"id": metrics.session_id},
-            {
-                "$set": {
-                    "behavior_analysis": analysis,
-                    "updated_at": datetime.now(timezone.utc).isoformat()
-                }
-            }
+            {"id": metrics.session_id, "status": "in_progress"},
+            {"$set": {"behavior_analysis": analysis, "updated_at": _now()}}
         )
-        
+
         logger.info(f"Behavior analyzed: Score {analysis['behavior_score']}/10")
-        
-        return {
-            "analysis": analysis,
-            "session_id": metrics.session_id
-        }
-        
+        return {"analysis": analysis, "session_id": metrics.session_id}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error analyzing behavior: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -534,99 +616,89 @@ async def ingest_intel_packet(packet: Dict[str, Any] = Body(...)):
 
 @api_router.post("/interview/decision")
 async def make_final_decision(request: DecisionRequest):
-    """Make final hiring decision using autonomous agent"""
+    """Make the final decision. A session is finalized once; later calls never overwrite it."""
     try:
         logger.info(f"Making decision for session: {request.session_id}")
-        
-        # Get session
-        session_doc = await sessions_collection.find_one({"id": request.session_id})
-        if not session_doc:
-            raise HTTPException(status_code=404, detail="Session not found")
-        
-        evaluations = session_doc.get('evaluations', [])
-        behavior_analysis = session_doc.get('behavior_analysis', {})
-        context = session_doc.get('context', {})
 
-        # If the interview was terminated for proctoring violations, record a
-        # disqualified decision regardless of how many questions were answered.
+        session_doc = await _load_session(request.session_id)
+
+        # Already finalized (completed / terminated / incomplete): return what was stored.
+        if (session_doc.get("status") or "in_progress") != "in_progress":
+            return {
+                "decision": session_doc.get("final_decision") or {},
+                "session_id": request.session_id,
+                "already_finalized": True,
+            }
+
+        evaluations = session_doc.get('evaluations') or []
+        behavior_analysis = session_doc.get('behavior_analysis') or {}
+        context = session_doc.get('context') or {}
+        violation_count = max(0, min(int(request.violation_count or 0), 99))
+        extra_fields: Dict[str, Any] = {}
+
         if request.terminated:
+            # Proctoring termination: disqualified regardless of how many questions were answered.
             answered = len(evaluations)
             avg = (sum(e.get('score', 0) for e in evaluations) / answered) if answered else 0
+            reason = (request.termination_reason or "Proctoring violations")[:200]
             decision_result = {
                 "decision": "Disqualified",
                 "final_score": round(avg, 1),
                 "summary": (
                     f"Interview terminated due to proctoring violations "
-                    f"({request.violation_count or 0} warnings). "
+                    f"({violation_count} warnings). "
                     f"Candidate answered {answered} question(s) before termination."
                 ),
                 "disqualified": True,
-                "termination_reason": request.termination_reason or "Proctoring violations",
-                "violation_count": request.violation_count or 0,
+                "termination_reason": reason,
+                "violation_count": violation_count,
             }
-            await sessions_collection.update_one(
-                {"id": request.session_id},
-                {
-                    "$set": {
-                        "final_decision": decision_result,
-                        "status": "terminated",
-                        "proctoring": {
-                            "terminated": True,
-                            "reason": request.termination_reason or "Proctoring violations",
-                            "violation_count": request.violation_count or 0,
-                        },
-                        "updated_at": datetime.now(timezone.utc).isoformat()
-                    }
-                }
-            )
-            logger.info(f"Interview terminated (violations={request.violation_count}) for {request.session_id}")
-            return {"decision": decision_result, "session_id": request.session_id}
-
-        if not evaluations:
-            # No answers and not terminated — record an incomplete decision instead of erroring
+            new_status = "terminated"
+            extra_fields["proctoring"] = {"terminated": True, "reason": reason, "violation_count": violation_count}
+        elif not evaluations:
             decision_result = {
                 "decision": "Incomplete",
                 "final_score": 0,
                 "summary": "The interview ended before any questions were answered.",
             }
-            await sessions_collection.update_one(
-                {"id": request.session_id},
-                {"$set": {"final_decision": decision_result, "status": "completed",
-                          "updated_at": datetime.now(timezone.utc).isoformat()}}
-            )
-            return {"decision": decision_result, "session_id": request.session_id}
-        
-        # Get autonomous agent
-        agent = get_agent()
-        
-        # Agent makes final decision
-        decision_result = agent.make_decision(
-            behavior_analysis=behavior_analysis,
-            context=context,
-            session_id=request.session_id
-        )
-        
-        # Update session
-        await sessions_collection.update_one(
-            {"id": request.session_id},
-            {
-                "$set": {
-                    "final_decision": decision_result,
-                    "status": "completed",
-                    "updated_at": datetime.now(timezone.utc).isoformat()
-                }
+            new_status = "incomplete"
+        elif not request.completed:
+            decision_result = {
+                "decision": "Incomplete",
+                "final_score": round(sum(e.get("score", 0) for e in evaluations) / len(evaluations), 1),
+                "summary": f"The candidate ended the interview early after answering {len(evaluations)} question(s).",
             }
+            new_status = "incomplete"
+        else:
+            try:
+                decision_result = await asyncio.to_thread(
+                    get_agent().make_decision,
+                    behavior_analysis=behavior_analysis,
+                    context=context,
+                    evaluations=evaluations,
+                    session_id=request.session_id,
+                )
+            except LLMUnavailableError as exc:
+                raise _ai_unavailable(exc)
+            new_status = "completed"
+
+        # Atomic write-once: only succeeds while the interview is still open.
+        result = await sessions_collection.update_one(
+            {"id": request.session_id, "status": "in_progress"},
+            {"$set": {"final_decision": decision_result, "status": new_status, "updated_at": _now(), **extra_fields}},
         )
-        
-        decision = decision_result.get('decision')
-        final_score = decision_result.get('final_score')
-        logger.info(f"Decision made: {decision} (Score: {final_score}/10)")
-        
-        return {
-            "decision": decision_result,
-            "session_id": request.session_id
-        }
-        
+        if result.matched_count == 0:
+            latest = await _load_session(request.session_id)
+            return {
+                "decision": latest.get("final_decision") or {},
+                "session_id": request.session_id,
+                "already_finalized": True,
+            }
+
+        logger.info(f"Decision made: {decision_result.get('decision')} (Score: {decision_result.get('final_score')}/10)")
+        return {"decision": decision_result, "session_id": request.session_id}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error making decision: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -643,69 +715,60 @@ async def get_session(session_id: str):
 
 @api_router.get("/interview/results/{session_id}")
 async def get_interview_results(session_id: str):
-    """Get formatted interview results for results page"""
+    """Formatted results. Every number comes from stored data; missing data is null, never invented."""
     try:
         session_doc = await sessions_collection.find_one({"id": session_id}, {"_id": 0})
         if not session_doc:
             raise HTTPException(status_code=404, detail="Session not found")
-        
+
         evaluations = session_doc.get('evaluations') or []
         behavior_analysis = session_doc.get('behavior_analysis') or {}
         final_decision = session_doc.get('final_decision') or {}
         questions = session_doc.get('questions') or []
-        
-        # Calculate overall score from evaluations
-        if evaluations:
-            scores = [e.get('score', 5) for e in evaluations]
-            overall_score = sum(scores) / len(scores)
-        else:
-            overall_score = 0
-        
-        # Build a question-id -> text lookup (question text lives in the questions array)
-        q_text_by_id = {}
-        for q in questions:
-            if isinstance(q, dict):
-                q_text_by_id[q.get('id')] = q.get('text') or q.get('question') or 'Question'
-        
-        # Extract question evaluations (defensive: 'question' may be an id string or missing)
+
+        scores = [e.get('score') for e in evaluations if isinstance(e.get('score'), (int, float))]
+        technical_score = round(sum(scores) / len(scores), 1) if scores else None
+
+        behavior_value = behavior_analysis.get('behavior_score')
+        behavioral_score = round(float(behavior_value), 1) if isinstance(behavior_value, (int, float)) else None
+
+        final_value = final_decision.get('final_score')
+        overall_score = round(float(final_value), 1) if isinstance(final_value, (int, float)) else technical_score
+
+        q_text_by_id = {q.get('id'): _question_text(q) or 'Question' for q in questions if isinstance(q, dict)}
+
         question_evaluations = []
         for e in evaluations:
             qref = e.get('question')
-            if isinstance(qref, dict):
-                q_text = qref.get('text') or qref.get('question') or 'Question'
-            else:
-                q_text = q_text_by_id.get(e.get('question_id'), 'Question')
+            q_text = _question_text(qref) if isinstance(qref, dict) else q_text_by_id.get(e.get('question_id'), 'Question')
             question_evaluations.append({
-                'question': q_text,
-                'score': e.get('score', 0),
+                'question': q_text or 'Question',
+                'score': e.get('score'),
                 'feedback': e.get('feedback', '')
             })
-        
-        # Get strengths and improvements from final decision or provide defaults
-        strengths = final_decision.get('strengths', [])
-        improvements = final_decision.get('improvements') or final_decision.get('weaknesses', [])
+
+        strengths = final_decision.get('strengths') or []
+        improvements = final_decision.get('improvements') or final_decision.get('weaknesses') or []
         feedback = final_decision.get('summary') or final_decision.get('feedback') or ''
-        
+
         return {
             "session_id": session_id,
-            "overall_score": round(overall_score, 1),
-            "technical_score": round(overall_score * 1.02, 1),  # Slightly adjusted
-            "behavioral_score": round(overall_score * 0.98, 1),  # Slightly adjusted
+            "status": session_doc.get('status') or 'in_progress',
+            "overall_score": overall_score,
+            "technical_score": technical_score,
+            "behavioral_score": behavioral_score,
             "questions_answered": len(evaluations),
-            "strengths": strengths[:4] if strengths else [
-                "Good communication",
-                "Problem-solving approach",
-                "Technical understanding"
-            ],
-            "improvements": improvements[:4] if improvements else [
-                "Deeper technical knowledge",
-                "More practical examples"
-            ],
-            "feedback": feedback if isinstance(feedback, str) else "Good overall performance!",
+            "strengths": strengths[:4],
+            "improvements": improvements[:4],
+            "feedback": feedback if isinstance(feedback, str) else '',
             "question_evaluations": question_evaluations,
-            "decision": final_decision.get('decision', 'No decision made yet'),
-            "final_score": final_decision.get('final_score', overall_score)
+            "decision": final_decision.get('decision'),
+            "final_score": overall_score,
+            "disqualified": bool(final_decision.get('disqualified')),
+            "violation_count": final_decision.get('violation_count'),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error getting interview results: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -798,86 +861,36 @@ async def websocket_interview(websocket: WebSocket, session_id: str):
                 await websocket.send_json({"type": "pong"})
             
             elif message_type == "question_request":
-                # Generate question via agent
+                # Same code path (and protections) as POST /interview/question
                 try:
-                    req_data = data.get("data", {})
-                    difficulty = req_data.get("difficulty", "medium")
-                    question_type = req_data.get("question_type", "technical")
-                    
-                    agent = get_agent()
-                    question = agent.generate_question(
-                        difficulty=difficulty,
-                        question_type=question_type,
-                        session_id=session_id
+                    req_data = data.get("data") or {}
+                    question = await _generate_for_session(
+                        session_id,
+                        req_data.get("difficulty"),
+                        req_data.get("question_type"),
                     )
-                    
-                    # Also persist to DB
-                    await sessions_collection.update_one(
-                        {"id": session_id},
-                        {
-                            "$push": {"questions": question},
-                            "$set": {"updated_at": datetime.now(timezone.utc).isoformat()}
-                        }
-                    )
-                    
-                    await websocket.send_json({
-                        "type": "question",
-                        "data": question
-                    })
+                    await websocket.send_json({"type": "question", "data": question})
+                except HTTPException as exc:
+                    await websocket.send_json({"type": "error", "data": {"message": exc.detail, "status": exc.status_code}})
                 except Exception as e:
                     logger.error(f"WS question generation error: {e}")
-                    await websocket.send_json({
-                        "type": "error",
-                        "data": {"message": f"Failed to generate question: {str(e)}"}
-                    })
-            
+                    await websocket.send_json({"type": "error", "data": {"message": "Failed to generate question."}})
+
             elif message_type == "answer":
-                # Evaluate answer via agent
+                # Same code path (and protections) as POST /interview/answer
                 try:
-                    req_data = data.get("data", {})
-                    answer_text = req_data.get("answer_text", "")
-                    question_id = req_data.get("question_id", "")
-                    
-                    # Get session to find the question
-                    session_doc = await sessions_collection.find_one({"id": session_id})
-                    questions = session_doc.get("questions", []) if session_doc else []
-                    question = next((q for q in questions if q.get("id") == question_id), None)
-                    context = session_doc.get("context", {}) if session_doc else {}
-                    
-                    if question:
-                        agent = get_agent()
-                        evaluation = agent.evaluate_answer(
-                            question=question,
-                            answer=answer_text,
-                            context=context,
-                            session_id=session_id
-                        )
-                        
-                        # Persist evaluation
-                        await sessions_collection.update_one(
-                            {"id": session_id},
-                            {
-                                "$push": {"evaluations": evaluation},
-                                "$set": {"updated_at": datetime.now(timezone.utc).isoformat()}
-                            }
-                        )
-                        
-                        await websocket.send_json({
-                            "type": "evaluation",
-                            "data": evaluation
-                        })
-                    else:
-                        await websocket.send_json({
-                            "type": "evaluation",
-                            "data": {"score": 5, "feedback": "Question not found in session."}
-                        })
+                    req_data = data.get("data") or {}
+                    evaluation = await _evaluate_for_session(
+                        session_id,
+                        req_data.get("question_id", ""),
+                        str(req_data.get("answer_text", ""))[:8000],
+                    )
+                    await websocket.send_json({"type": "evaluation", "data": evaluation})
+                except HTTPException as exc:
+                    await websocket.send_json({"type": "error", "data": {"message": exc.detail, "status": exc.status_code}})
                 except Exception as e:
                     logger.error(f"WS answer evaluation error: {e}")
-                    await websocket.send_json({
-                        "type": "error",
-                        "data": {"message": f"Failed to evaluate answer: {str(e)}"}
-                    })
-            
+                    await websocket.send_json({"type": "error", "data": {"message": "Failed to evaluate answer."}})
             elif message_type == "voice_chunk":
                 # Handle voice streaming
                 await websocket.send_json({

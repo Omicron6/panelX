@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import { Clock, Briefcase, Target, Play, Loader, AlertCircle } from 'lucide-react';
+import { apiFetch } from '@/lib/api';
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
@@ -14,7 +15,7 @@ const Interviews = () => {
   useEffect(() => {
     const fetchSessions = async () => {
       try {
-        const response = await fetch(`${apiRoot}/interview/sessions?limit=20`);
+        const response = await apiFetch(`${apiRoot}/interview/sessions?limit=20`);
         if (!response.ok) throw new Error('Failed to fetch sessions');
         const data = await response.json();
         setSessions(data.sessions || []);
@@ -81,7 +82,7 @@ const Interviews = () => {
           const interviewType = context.interview_type || 'technical';
           const companyType = context.company_type || 'startup';
           const status = session.status || 'in_progress';
-          const isCompleted = status === 'completed';
+          const isCompleted = status !== 'in_progress';
 
           return (
             <motion.div

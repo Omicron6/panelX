@@ -42,38 +42,83 @@ if (typeof window !== 'undefined' && window.speechSynthesis) {
  * natural-sounding voice and slightly slower, warmer delivery.
  * onEnd fires when speech finishes (useful to know when TTS releases the mic).
  */
-export function speak(text, { rate = 0.95, pitch = 1.05, volume = 1.0, onEnd } = {}) {
+export function speak(text, { rate = 0.95, pitch = 1.05, volume = 1.0, onEnd, interrupt = true } = {}) {
+  let finished = false;
+  let watchdog = null;
+  let keepAlive = null;
+
+  // Runs onEnd at most once, however the utterance ends.
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(watchdog);
+    clearInterval(keepAlive);
+    if (onEnd) onEnd();
+  };
+  // The utterance was replaced by a newer one: its follow-up step is superseded, so do not run it.
+  const abandon = () => {
+    finished = true;
+    clearTimeout(watchdog);
+    clearInterval(keepAlive);
+  };
+
   try {
     if (typeof window === 'undefined' || !window.speechSynthesis || !text) {
-      if (onEnd) onEnd();
+      finish();
       return;
     }
-    window.speechSynthesis.cancel();
+    if (interrupt) window.speechSynthesis.cancel();
+
     const utter = new SpeechSynthesisUtterance(text);
     const voice = _preferredVoice || pickPreferredVoice();
     if (voice) utter.voice = voice;
     utter.rate = rate;
     utter.pitch = pitch;
     utter.volume = volume;
-    if (onEnd) {
-      utter.onend = onEnd;
-      utter.onerror = onEnd;
-    }
+
+    utter.onend = finish;
+    utter.onerror = (event) => {
+      const reason = event && event.error;
+      if (reason === 'canceled' || reason === 'interrupted') abandon();
+      else finish();
+    };
+
+    // Chrome sometimes never fires onend (hidden tab, long text, no voices). Never stall the interview.
+    watchdog = setTimeout(finish, Math.min(90000, text.length * 90 + 5000));
+    // Chrome also silently stops long utterances after ~15s; pause/resume keeps them going.
+    keepAlive = setInterval(() => {
+      const synth = window.speechSynthesis;
+      if (synth.speaking && !synth.paused) {
+        synth.pause();
+        synth.resume();
+      }
+    }, 10000);
+
     window.speechSynthesis.speak(utter);
   } catch (e) {
     console.warn('speak failed:', e);
-    if (onEnd) onEnd();
+    finish();
   }
 }
 
 /**
- * Speak a short warning. Gentle by design: rate-limited so it never nags.
+ * Speak a short warning. Gentle by design: rate-limited so it never nags, and it
+ * queues behind whatever is being said instead of cutting it off.
  */
 export function speakWarning(text, { minGapMs = 8000 } = {}) {
   const now = Date.now();
   if (now - _lastWarnAt < minGapMs) return;
   _lastWarnAt = now;
-  speak(text, { volume: 0.9 });
+  speak(text, { volume: 0.9, interrupt: false });
+}
+
+/** Make markdown/code symbols readable for text-to-speech. */
+export function toSpeakableText(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?```/g, ' (a code sample is shown on screen) ')
+    .replace(/[`*_#>]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 // ---------- Anomaly flag -> human message mapping ----------

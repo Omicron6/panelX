@@ -5,7 +5,8 @@ import { Clock, Activity, ArrowRight, X } from 'lucide-react';
 import { createVisionIntelEngine } from '@/lib/visionIntelEngine';
 import { createStreamVisionSession } from '@/lib/streamVisionSession';
 import { createAudioIntelEngine } from '@/lib/audioIntelEngine';
-import { speak, speakWarning, evaluateProctorWarning, getWarningForFlag, createSpeechRecognizer, isSpeechRecognitionSupported } from '@/lib/proctorUtils';
+import { speak, speakWarning, evaluateProctorWarning, getWarningForFlag, createSpeechRecognizer, isSpeechRecognitionSupported, toSpeakableText } from '@/lib/proctorUtils';
+import { apiFetch, getApiRoot } from '@/lib/api';
 
 const MAX_VIOLATIONS = 3;
 
@@ -241,6 +242,25 @@ const PreInterviewScreen = ({ onStart, candidateName, onCandidateNameChange }) =
   );
 };
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Pull a readable message out of an API error response.
+const readError = async (response) => {
+  try {
+    const body = await response.json();
+    if (typeof body?.detail === 'string') return body.detail;
+  } catch (e) {
+    // not JSON
+  }
+  return `Request failed (${response.status})`;
+};
+
+const friendlyError = (error) => {
+  if (error && error.name === 'AbortError') return 'The server took too long to respond.';
+  if (error instanceof TypeError) return 'Could not reach the server. Please check your internet connection.';
+  return error?.message || 'Something went wrong.';
+};
+
 const Interview = () => {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -253,30 +273,30 @@ const Interview = () => {
   const [currentQuestion, setCurrentQuestion] = useState(1);
   const currentQuestionRef = useRef(1); // always-fresh copy for async callbacks
   const [stream, setStream] = useState(null);
-  const [wsStatus, setWsStatus] = useState('disconnected');
   const videoRef = useRef(null);
   const containerRef = useRef(null);
   const wsRef = useRef(null);
   const intelIntervalRef = useRef(null);
   const seqRef = useRef(0);
+  const tickRef = useRef(0);
   const visionEngineRef = useRef(null);
   const streamVisionSessionRef = useRef(null);
   const audioEngineRef = useRef(null);
-  const [visionReady, setVisionReady] = useState(false);
-  
+
   // Agent integration states
   const [sessionId, setSessionId] = useState(null);
-  const [agentContext, setAgentContext] = useState(null);
   const [currentQuestionData, setCurrentQuestionData] = useState(null);
-  const [questionsList, setQuestionsList] = useState([]);
   const [answerText, setAnswerText] = useState('');
-  const [currentEvaluation, setCurrentEvaluation] = useState(null);
   const [isLoadingQuestion, setIsLoadingQuestion] = useState(false);
   const [isSavingAnswer, setIsSavingAnswer] = useState(false);
-  const [interviewStartTime, setInterviewStartTime] = useState(null);
+  const [questionError, setQuestionError] = useState('');
+  const [submitError, setSubmitError] = useState('');
+  // Session settings (question count, duration, difficulty) come from the session the admin created.
   const [totalQuestionsFromAgent, setTotalQuestionsFromAgent] = useState(5);
-  // Interview difficulty — defaults to easy for demos.
-  const [sessionDifficulty, setSessionDifficulty] = useState('easy');
+
+  // Proctoring readiness: the interview does not start until the camera and face analysis are running.
+  const [proctoringStatus, setProctoringStatus] = useState('starting'); // starting | active | unavailable
+  const [proctoringMessage, setProctoringMessage] = useState('');
 
   // Speech-to-text state
   const [isListening, setIsListening] = useState(false);
@@ -297,129 +317,195 @@ const Interview = () => {
   const lastViolationAtRef = useRef(0);
   const interviewEndingRef = useRef(false);
 
-  // Fallback questions if agent unavailable
-  const questions = [
-    "Tell me about your experience with React and modern frontend development.",
-    "Explain REST APIs with a practical example from your work.",
-    "How do you approach problem-solving in complex technical challenges?",
-    "Describe your experience with state management in large-scale applications.",
-    "Where do you see yourself growing professionally in the next few years?"
-  ];
+  // Always-fresh copies of values that async callbacks (speech, timers, DOM listeners) need.
+  // Handlers created once (recognizer, visibilitychange, intervals) read these instead of stale state.
+  const sessionIdRef = useRef(null);
+  const streamRef = useRef(null);
+  const currentQuestionDataRef = useRef(null);
+  const totalQuestionsRef = useRef(5);
+  const difficultyRef = useRef('easy');
+  const answerTextRef = useRef('');
+  const finishedRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const proctoringStatusRef = useRef('starting');
+  const submitRef = useRef(null);
+  const nextQuestionRef = useRef(null);
+  const registerViolationRef = useRef(null);
+  const finishInterviewRef = useRef(null);
 
-  // Agent API functions
-  const getApiBase = () => {
-    const apiBase = process.env.REACT_APP_API_URL || 'http://localhost:8001';
-    const normalizedApiBase = apiBase.replace(/\/$/, '');
-    return normalizedApiBase.endsWith('/api') ? normalizedApiBase : `${normalizedApiBase}/api`;
+  answerTextRef.current = answerText;
+
+  const setProctoring = (status, message = '') => {
+    proctoringStatusRef.current = status;
+    setProctoringStatus(status);
+    setProctoringMessage(message);
+  };
+
+  // Release everything that uses the camera, microphone or speakers. Reads refs only,
+  // so it is safe to call from any (even stale) closure and from unmount.
+  const stopAllMedia = () => {
+    try {
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
+    } catch (e) {
+      // ignore
+    }
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    if (recognizerRef.current) {
+      recognizerRef.current.stop();
+      recognizerRef.current = null;
+    }
+    if (intelIntervalRef.current) {
+      clearInterval(intelIntervalRef.current);
+      intelIntervalRef.current = null;
+    }
+    if (visionEngineRef.current) {
+      visionEngineRef.current.dispose();
+      visionEngineRef.current = null;
+    }
+    if (audioEngineRef.current) {
+      audioEngineRef.current.dispose();
+      audioEngineRef.current = null;
+    }
+    if (streamVisionSessionRef.current) {
+      try {
+        Promise.resolve(streamVisionSessionRef.current.disconnect()).catch(() => {});
+      } catch (e) {
+        // ignore
+      }
+      streamVisionSessionRef.current = null;
+    }
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    const tracks = new Set([
+      ...(streamRef.current && streamRef.current.getTracks ? streamRef.current.getTracks() : []),
+      ...(videoRef.current && videoRef.current.srcObject && videoRef.current.srcObject.getTracks
+        ? videoRef.current.srcObject.getTracks()
+        : []),
+    ]);
+    tracks.forEach((track) => track.stop());
+    if (videoRef.current) videoRef.current.srcObject = null;
+    streamRef.current = null;
+  };
+
+  // Apply the settings the admin chose for this session. Older sessions have none and keep the defaults.
+  const applySessionSettings = (settings) => {
+    if (!settings) return;
+    const count = Number(settings.question_count);
+    const minutes = Number(settings.duration_minutes);
+    const difficulty = String(settings.difficulty || '').toLowerCase();
+    if (count >= 1 && count <= 20) {
+      totalQuestionsRef.current = count;
+      setTotalQuestionsFromAgent(count);
+    }
+    if (minutes >= 5) {
+      setTimeLeft(Math.round(minutes * 60));
+    }
+    if (['easy', 'medium', 'hard'].includes(difficulty)) {
+      difficultyRef.current = difficulty;
+    }
   };
 
   const initializeInterviewSession = async () => {
-    try {
-      const apiRoot = getApiBase();
+    const apiRoot = getApiRoot();
 
-      // 1) If the URL id is a real admin-created session, use it directly.
-      if (id && id !== 'interview' && id !== 'local-session') {
-        try {
-          const existing = await fetch(`${apiRoot}/interview/session/${id}`);
-          if (existing.ok) {
-            const sessionDoc = await existing.json();
-            setSessionId(sessionDoc.id);
-            setAgentContext(sessionDoc.context || null);
-            setInterviewStartTime(Date.now());
-            console.log('[Agent] Using existing admin session:', sessionDoc.id);
-            return sessionDoc.id;
-          }
-        } catch (e) {
-          console.warn('[Agent] Could not load existing session, will create a new one.', e);
+    // 1) A real admin-created session: use it as it is, including its settings.
+    if (id && id !== 'interview' && id !== 'local-session') {
+      const existing = await apiFetch(`${apiRoot}/interview/session/${id}`);
+      if (existing.ok) {
+        const sessionDoc = await existing.json();
+        if ((sessionDoc.status || 'in_progress') !== 'in_progress') {
+          throw new Error('This interview has already ended.');
         }
+        setSessionId(sessionDoc.id);
+        sessionIdRef.current = sessionDoc.id;
+        applySessionSettings(sessionDoc.settings);
+        console.log('[Agent] Using existing admin session:', sessionDoc.id);
+        return sessionDoc.id;
       }
+      if (existing.status !== 404) throw new Error(await readError(existing));
+      // 404: unknown id, fall through to the demo session below.
+    }
 
-      // 2) Otherwise create a new session (demo / direct access fallback).
-      const response = await fetch(`${apiRoot}/interview/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          candidate_name: candidateName.trim() || 'Candidate',
-          job_description: 'Software Developer Role with focus on frontend and API development',
-          required_skills: ['React', 'JavaScript', 'REST API', 'Problem Solving'],
-          candidate_resume: 'Experienced software developer',
-          interview_type: 'technical',
-          company_type: 'startup'
-        })
-      });
+    // 2) Otherwise create a new session (demo / direct access fallback).
+    const response = await apiFetch(`${apiRoot}/interview/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        candidate_name: candidateName.trim() || 'Candidate',
+        job_description: 'Software Developer Role with focus on frontend and API development',
+        required_skills: ['React', 'JavaScript', 'REST API', 'Problem Solving'],
+        candidate_resume: 'Experienced software developer',
+        interview_type: 'technical',
+        company_type: 'startup'
+      })
+    });
+    if (!response.ok) throw new Error(await readError(response));
 
-      if (!response.ok) throw new Error('Failed to start interview');
+    const data = await response.json();
+    setSessionId(data.session_id);
+    sessionIdRef.current = data.session_id;
+    applySessionSettings(data.settings);
+    console.log('[Agent] New interview session created:', data.session_id);
+    return data.session_id;
+  };
 
-      const data = await response.json();
-      const realSessionId = data.session_id;
-      setSessionId(realSessionId);
-      setAgentContext(data.context);
-      setInterviewStartTime(Date.now());
+  // Loads the next question. Never substitutes a hardcoded question: on failure the candidate is told and can retry.
+  const fetchNextQuestion = async (currentSessionId, questionNumber) => {
+    const qNum = questionNumber || currentQuestionRef.current;
+    const total = totalQuestionsRef.current;
+    // Earlier questions are theoretical; the last one is a coding task (when there is more than one question).
+    const questionType = qNum >= total && total >= 2 ? 'coding' : 'theoretical';
+    const apiRoot = getApiRoot();
 
-      console.log('[Agent] New interview session created:', realSessionId);
-      return realSessionId;
+    setQuestionError('');
+    setIsLoadingQuestion(true);
+    try {
+      let lastError = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (unmountedRef.current || finishedRef.current) return null;
+        try {
+          const response = await apiFetch(`${apiRoot}/interview/question`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              session_id: currentSessionId || sessionIdRef.current,
+              difficulty: difficultyRef.current,
+              question_type: questionType,
+              candidate_name: candidateName.trim() || undefined
+            })
+          });
+          if (response.ok) {
+            const data = await response.json();
+            currentQuestionDataRef.current = data.question;
+            setCurrentQuestionData(data.question);
+            setAnswerText('');
+            console.log('[Agent] Question fetched:', data.question.id);
+            return data.question;
+          }
+          lastError = new Error(await readError(response));
+          if (response.status !== 502) break; // only an AI outage is worth retrying here
+        } catch (error) {
+          lastError = error;
+        }
+        if (attempt < 2) await sleep(2500 * (attempt + 1));
+      }
+      throw lastError || new Error('Failed to load the question.');
     } catch (error) {
-      console.error('[Agent] Failed to initialize interview:', error);
-      throw error;
+      console.error('[Agent] Failed to fetch question:', error);
+      setQuestionError(friendlyError(error));
+      return null;
+    } finally {
+      setIsLoadingQuestion(false);
     }
   };
 
-  const fetchNextQuestion = async (currentSessionId, questionNumber) => {
-    // Keep these available to both the request and its error fallback.
-    const qNum = questionNumber || currentQuestionRef.current;
-    const isLast = qNum >= totalQuestionsFromAgent;
-    const questionType = isLast ? 'coding' : 'theoretical';
-    const difficulty = sessionDifficulty;
-
-    try {
-      const apiRoot = getApiBase();
-      setIsLoadingQuestion(true);
-
-      const response = await fetch(`${apiRoot}/interview/question`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          session_id: currentSessionId || sessionId,
-          difficulty,
-          question_type: questionType,
-          candidate_name: candidateName.trim() || undefined
-        })
-      });
-
-      if (!response.ok) throw new Error('Failed to fetch question');
-      
-      const data = await response.json();
-      setCurrentQuestionData(data.question);
-      setQuestionsList((prev) => [...prev, data.question]);
-      setAnswerText('');
-      setCurrentEvaluation(null);
-      
-      console.log('[Agent] Question fetched:', data.question.id);
-      setIsLoadingQuestion(false);
-      return data.question;
-    } catch (error) {
-      console.error('[Agent] Failed to fetch question, using fallback:', error);
-      // Build a local fallback question so the interview keeps working
-      // (answer box, TTS, and submit all depend on currentQuestionData).
-      const fallbackText = questions[(qNum - 1) % questions.length];
-      const fallbackQuestion = {
-        id: `fallback-${qNum}-${Date.now()}`,
-        question: fallbackText,
-        text: fallbackText,
-        type: questionType,
-        difficulty,
-        generation_source: 'client_fallback',
-      };
-      setCurrentQuestionData(fallbackQuestion);
-      setQuestionsList((prev) => [...prev, fallbackQuestion]);
-      setAnswerText('');
-      setCurrentEvaluation(null);
-      setIsLoadingQuestion(false);
-      return fallbackQuestion;
-    } finally {
-      // Never strand the interview behind the loading overlay after a failed fetch.
-      setIsLoadingQuestion(false);
-    }
+  const retryQuestion = () => {
+    fetchNextQuestion(sessionIdRef.current, currentQuestionRef.current);
   };
 
   // Silence-based auto-submit: after the candidate stops speaking for a few
@@ -430,16 +516,17 @@ const Interview = () => {
     silenceTimerRef.current = setTimeout(() => {
       const finalAnswer = (currentAnswer || '').trim();
       // Only auto-submit if there's a meaningful answer and not already submitted
-      if (finalAnswer.length >= 2 && !submittedRef.current) {
-        console.log('[Interview] Silence detected — auto-submitting answer');
+      if (finalAnswer.length >= 2 && !submittedRef.current && submitRef.current) {
+        console.log('[Interview] Silence detected, auto-submitting answer');
         stopListening();
-        submitAnswerToAgent(finalAnswer);
+        submitRef.current(finalAnswer);
       }
     }, SILENCE_MS);
   };
 
   // ---- Speech-to-text controls ----
   const startListening = () => {
+    if (finishedRef.current) return;
     // Stop the AI from talking so the mic doesn't capture its voice
     if (window.speechSynthesis) window.speechSynthesis.cancel();
 
@@ -475,7 +562,7 @@ const Interview = () => {
     }
 
     // Preserve whatever the candidate already has in the box
-    answerBaseRef.current = answerText || '';
+    answerBaseRef.current = answerTextRef.current || '';
     recognizerRef.current.start();
     setIsListening(true);
     setInterviewState('listening');
@@ -493,93 +580,108 @@ const Interview = () => {
     setInterimText('');
   };
 
-  const submitAnswerToAgent = async (answerText) => {
-    try {
-      if (!currentQuestionData) return;
-      if (submittedRef.current) return; // already submitted this question
-      submittedRef.current = true;
-      // Stop capturing speech when the answer is submitted
-      if (silenceTimerRef.current) {
-        clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = null;
-      }
-      if (recognizerRef.current) {
-        recognizerRef.current.stop();
-        setIsListening(false);
-        setInterimText('');
-      }
-      
-      const apiRoot = getApiBase();
-      setIsSavingAnswer(true);
+  // Saves one answer. Only moves on once the server has actually stored it; otherwise the
+  // candidate sees the problem and can retry (the answer text stays in the box).
+  const submitAnswerToAgent = async (answerValue) => {
+    const question = currentQuestionDataRef.current;
+    const sid = sessionIdRef.current;
+    if (!question || !sid || finishedRef.current) return;
+    if (submittedRef.current) return; // already submitted this question
+    submittedRef.current = true;
 
-      const response = await fetch(`${apiRoot}/interview/answer`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          session_id: sessionId,
-          question_id: currentQuestionData.id,
-          answer_text: answerText,
-          attempt: 1
-        })
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        console.log('[Agent] Answer evaluated (hidden):', data.evaluation?.score);
-      } else {
-        // Fallback question (not in DB) or transient error — don't block the flow
-        console.warn('[Agent] Answer not scored by backend (continuing anyway)');
-      }
-
-      setInterviewState('processing');
-      const isLastQuestion = currentQuestionRef.current >= totalQuestionsFromAgent;
-
-      // Brief, neutral acknowledgement — no score revealed.
-      const ack = isLastQuestion
-        ? 'Thank you. That was the last question. Let me prepare your results.'
-        : 'Thank you. Let\'s move on to the next question.';
-
-      speak(ack, {
-        onEnd: () => {
-          setInterviewState('idle');
-          setTimeout(() => { handleNextQuestion(); }, 400);
-        },
-      });
-
-      setIsSavingAnswer(false);
-    } catch (error) {
-      console.error('[Agent] Error submitting answer (continuing):', error);
-      setIsSavingAnswer(false);
-      // Still advance so the interview never gets stuck
-      setInterviewState('idle');
-      setTimeout(() => { handleNextQuestion(); }, 400);
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
     }
+    if (recognizerRef.current) {
+      recognizerRef.current.stop();
+      setIsListening(false);
+      setInterimText('');
+    }
+
+    setSubmitError('');
+    setIsSavingAnswer(true);
+    setInterviewState('processing');
+
+    const apiRoot = getApiRoot();
+    let saved = false;
+    let failure = '';
+    for (let attempt = 0; attempt < 3 && !saved; attempt += 1) {
+      try {
+        const response = await apiFetch(`${apiRoot}/interview/answer`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: sid,
+            question_id: question.id,
+            answer_text: answerValue
+          })
+        });
+        if (response.ok) {
+          saved = true;
+          break;
+        }
+        const message = await readError(response);
+        if (response.status === 409 && /already been answered/i.test(message)) {
+          saved = true; // an earlier attempt was stored even though its reply was lost
+          break;
+        }
+        failure = message;
+        // Retry only temporary problems: AI outage (502) or an answer still being evaluated (409).
+        if (!(response.status === 502 || (response.status === 409 && /being evaluated/i.test(message)))) break;
+      } catch (error) {
+        failure = friendlyError(error);
+      }
+      if (attempt < 2) await sleep(2500 * (attempt + 1));
+    }
+
+    setIsSavingAnswer(false);
+    if (finishedRef.current) return;
+
+    if (!saved) {
+      submittedRef.current = false; // allow retry
+      setSubmitError(failure || 'We could not save your answer.');
+      setInterviewState('idle');
+      return;
+    }
+
+    const isLastQuestion = currentQuestionRef.current >= totalQuestionsRef.current;
+    // Brief, neutral acknowledgement. No score is revealed.
+    const ack = isLastQuestion
+      ? 'Thank you. That was the last question. Let me prepare your results.'
+      : 'Thank you. Let\'s move on to the next question.';
+
+    speak(ack, {
+      onEnd: () => {
+        setInterviewState('idle');
+        setTimeout(() => { if (nextQuestionRef.current) nextQuestionRef.current(); }, 400);
+      },
+    });
   };
 
   const sendBehaviorAnalysisToAgent = async (visionSnapshot, audioSnapshot) => {
     try {
-      if (!sessionId) return;
-      
-      const apiRoot = getApiBase();
-      
-      const response = await fetch(`${apiRoot}/interview/behavior`, {
+      const sid = sessionIdRef.current;
+      // No camera data means nothing to report. Never send invented numbers.
+      if (!sid || !visionSnapshot || !visionSnapshot.sample_count) return;
+
+      const response = await apiFetch(`${getApiRoot()}/interview/behavior`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          session_id: sessionId,
-          eye_contact: visionSnapshot?.eye_contact || 0.75,
-          attention_score: visionSnapshot?.attention_score || 0.80,
+          session_id: sid,
+          eye_contact: visionSnapshot.eye_contact ?? 0,
+          attention_score: visionSnapshot.attention_score ?? 0,
           additional_metrics: {
-            face_presence: visionSnapshot?.face_presence_ratio || 0.95,
-            stress_level: visionSnapshot?.stress_proxy || 0.3,
-            audio_speaking: audioSnapshot?.isSpeaking || false,
-            audio_volume: audioSnapshot?.volumeLevel || 0
+            face_presence: visionSnapshot.face_presence_ratio ?? 0,
+            stress_level: visionSnapshot.stress_proxy ?? 0,
+            audio_speaking: audioSnapshot?.isSpeaking ? 1 : 0,
+            audio_volume: audioSnapshot?.volumeLevel ?? 0
           }
         })
-      });
+      }, { retries: 0, silent: true });
 
-      if (!response.ok) throw new Error('Failed to send behavior analysis');
-      
+      if (!response.ok) return;
       const data = await response.json();
       console.log('[Agent] Behavior analysis:', data.analysis);
       return data.analysis;
@@ -593,30 +695,43 @@ const Interview = () => {
     setSpeechSupported(isSpeechRecognitionSupported());
   }, []);
 
+  // Leaving the page for any reason must release the camera, microphone and speech.
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      stopAllMedia();
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Tab-switch / window-blur detection = proctoring violation
   useEffect(() => {
-    if (showGuidelines) return;
+    if (showGuidelines) return undefined;
 
     const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') {
+      if (document.visibilityState === 'hidden' && registerViolationRef.current) {
         const warning = getWarningForFlag('tab_switch');
-        if (warning) registerViolation(warning);
+        if (warning) registerViolationRef.current(warning);
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showGuidelines]);
 
   // Read each new question aloud once, then auto-start listening.
   useEffect(() => {
     const qText = currentQuestionData?.text || currentQuestionData?.question;
-    if (!qText || isLoadingQuestion) return;
+    if (!qText || isLoadingQuestion || finishedRef.current) return;
 
     // Reset answer for the new question
     setAnswerText('');
     setInterimText('');
+    setSubmitError('');
     answerBaseRef.current = '';
     submittedRef.current = false; // allow a fresh submit for the new question
 
@@ -629,8 +744,9 @@ const Interview = () => {
       setIsListening(false);
     }
 
-    speak('Here is your next question. ' + qText, {
+    speak('Here is your next question. ' + toSpeakableText(qText), {
       onEnd: () => {
+        if (finishedRef.current) return;
         console.log('[Interview] Finished reading question, starting to listen');
         // After the AI finishes reading, automatically start listening
         if (speechSupported) {
@@ -645,7 +761,7 @@ const Interview = () => {
 
   // Central handler: register a proctoring violation, warn, and enforce strikes.
   const registerViolation = (warning) => {
-    if (interviewEndingRef.current) return;
+    if (interviewEndingRef.current || finishedRef.current) return;
 
     // Global cooldown so a single event isn't counted many times in a row
     const now = Date.now();
@@ -661,7 +777,8 @@ const Interview = () => {
     const remaining = MAX_VIOLATIONS - count;
 
     if (count >= MAX_VIOLATIONS) {
-      // Third strike — end the interview
+      // Third strike: end the interview
+      interviewEndingRef.current = true;
       const endMsg = {
         flag: warning.flag,
         title: 'Interview ended',
@@ -672,12 +789,12 @@ const Interview = () => {
       speak('You have exceeded the allowed number of warnings. The interview will now end.', {
         onEnd: () => endInterviewForViolation(),
       });
-      // Safety fallback in case TTS doesn't fire onEnd
+      // Safety fallback in case speech never finishes
       setTimeout(() => endInterviewForViolation(), 6000);
     } else {
       const withStrike = {
         ...warning,
-        message: `${warning.message}  (Warning ${count} of ${MAX_VIOLATIONS} — ${remaining} left before the interview ends.)`,
+        message: `${warning.message}  (Warning ${count} of ${MAX_VIOLATIONS}. ${remaining} left before the interview ends.)`,
       };
       setProctorWarning(withStrike);
       speakWarning(warning.voice);
@@ -688,15 +805,16 @@ const Interview = () => {
   };
 
   const endInterviewForViolation = () => {
-    if (interviewEndingRef.current) return;
-    interviewEndingRef.current = true;
-    finishInterview(true);
+    if (finishInterviewRef.current) finishInterviewRef.current(true, false);
   };
 
   // Proctoring: evaluate the vision snapshot and warn/strike on malpractice.
   const checkProctoring = (snapshot) => {
     const warning = evaluateProctorWarning(snapshot);
-    if (!warning) return;
+    if (!warning) {
+      proctorWarnCountRef.current = {};
+      return;
+    }
 
     // Require the same flag to appear twice in a row before acting,
     // so a single noisy frame doesn't trigger a false alarm.
@@ -709,53 +827,26 @@ const Interview = () => {
     if (counts[warning.flag] < 2) return;
     counts[warning.flag] = 0;
 
-    registerViolation(warning);
+    if (registerViolationRef.current) registerViolationRef.current(warning);
   };
 
-  // Initialize camera when interview starts
+  // Start camera + connection when the interview starts; release everything if the interview is abandoned.
   useEffect(() => {
     if (!showGuidelines) {
       startCamera();
       connectInterviewSocket();
     }
     return () => {
-      // Cleanup camera stream
-      if (stream) {
-        stream.getTracks().forEach(track => track.stop());
-      }
-      if (intelIntervalRef.current) {
-        clearInterval(intelIntervalRef.current);
-        intelIntervalRef.current = null;
-      }
-      if (visionEngineRef.current) {
-        visionEngineRef.current.dispose();
-        visionEngineRef.current = null;
-      }
-      if (audioEngineRef.current) {
-        audioEngineRef.current.dispose();
-        audioEngineRef.current = null;
-      }
-      if (streamVisionSessionRef.current) {
-        streamVisionSessionRef.current.disconnect();
-        streamVisionSessionRef.current = null;
-      }
-      if (recognizerRef.current) {
-        recognizerRef.current.stop();
-        recognizerRef.current = null;
-      }
-      if (silenceTimerRef.current) {
-        clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = null;
-      }
-      // Stop any AI speech on unmount
-      if (window.speechSynthesis) window.speechSynthesis.cancel();
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
+      stopAllMedia();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showGuidelines]);
+
+  useEffect(() => {
+    if (stream && videoRef.current && videoRef.current.srcObject !== stream) {
+      videoRef.current.srcObject = stream;
+    }
+  }, [stream]);
 
   useEffect(() => {
     if (!showGuidelines && stream && videoRef.current) {
@@ -764,29 +855,29 @@ const Interview = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showGuidelines, stream]);
 
+  // One stable interval for packets, proctoring checks and behavior uploads.
+  // It reads refs, so it never needs to be rebuilt when interview state changes.
   useEffect(() => {
-    if (!showGuidelines && stream) {
-      if (intelIntervalRef.current) {
-        clearInterval(intelIntervalRef.current);
-      }
+    if (showGuidelines || !stream) return undefined;
 
+    tickRef.current = 0;
+    sendVisionIntelPacket();
+
+    intelIntervalRef.current = setInterval(() => {
       sendVisionIntelPacket();
 
-      intelIntervalRef.current = setInterval(() => {
-        sendVisionIntelPacket();
-
-        const snapshot = visionEngineRef.current ? visionEngineRef.current.snapshot() : null;
-
-        // Proctoring: gently warn on malpractice signals
+      const snapshot = visionEngineRef.current ? visionEngineRef.current.snapshot() : null;
+      if (snapshot && snapshot.sample_count > 0) {
         checkProctoring(snapshot);
 
-        // Send behavior analysis every 10 seconds
-        if (sessionId && currentQuestion % 2 === 0) {
+        // Behavior upload every second tick (about 10 seconds)
+        tickRef.current += 1;
+        if (tickRef.current % 2 === 0) {
           const audioSnapshot = audioEngineRef.current ? audioEngineRef.current.snapshot() : null;
           sendBehaviorAnalysisToAgent(snapshot, audioSnapshot);
         }
-      }, 5000);
-    }
+      }
+    }, 5000);
 
     return () => {
       if (intelIntervalRef.current) {
@@ -795,43 +886,70 @@ const Interview = () => {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showGuidelines, stream, interviewState, sessionId]);
+  }, [showGuidelines, stream]);
 
   const startCamera = async () => {
     try {
+      setProctoring('starting');
       const mediaStream = await navigator.mediaDevices.getUserMedia({
         video: { width: 1280, height: 720 },
         audio: true
       });
+      if (unmountedRef.current || finishedRef.current) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = mediaStream;
       setStream(mediaStream);
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
       }
     } catch (error) {
       console.error('Error accessing camera:', error);
-      alert('Unable to access camera. Please grant camera permissions and try again.');
+      setProctoring(
+        'unavailable',
+        'Camera and microphone access is required for this proctored interview. Allow access in your browser, then press Retry.'
+      );
     }
   };
 
+  // Starts face analysis. Fails closed: if it cannot start, the interview waits instead of running unproctored.
   const initVisionAndStream = async () => {
-    try {
-      if (!visionEngineRef.current) {
-        const engine = createVisionIntelEngine({ fps: 12, maxFaces: 2 });
-        await engine.init();
-        engine.start(videoRef.current);
-        visionEngineRef.current = engine;
-        setVisionReady(true);
+    setProctoring('starting');
+    let ready = false;
+    for (let attempt = 0; attempt < 2 && !ready; attempt += 1) {
+      try {
+        if (!visionEngineRef.current) {
+          const engine = createVisionIntelEngine({ fps: 12, maxFaces: 2 });
+          await engine.init();
+          if (unmountedRef.current || finishedRef.current) {
+            engine.dispose();
+            return;
+          }
+          engine.start(videoRef.current);
+          visionEngineRef.current = engine;
+        }
+        ready = true;
+      } catch (error) {
+        console.warn('MediaPipe vision engine failed to start:', error);
+        if (attempt === 0) await sleep(1500);
       }
-    } catch (error) {
-      console.warn('MediaPipe vision engine unavailable. Using telemetry fallback.', error);
-      setVisionReady(false);
     }
+
+    if (!ready) {
+      setProctoring(
+        'unavailable',
+        'Proctoring could not start because the face-analysis model failed to load. Check your internet connection, then press Retry.'
+      );
+      return;
+    }
+    setProctoring('active');
 
     // Initialize audio capture from media stream
     try {
-      if (!audioEngineRef.current && stream) {
+      if (!audioEngineRef.current && streamRef.current) {
         const audioEngine = createAudioIntelEngine();
-        const audioInitSuccess = await audioEngine.init(stream);
+        const audioInitSuccess = await audioEngine.init(streamRef.current);
         if (audioInitSuccess) {
           audioEngineRef.current = audioEngine;
           console.log('[Interview] Audio engine initialized');
@@ -853,6 +971,30 @@ const Interview = () => {
     }
   };
 
+  const retryProctoring = async () => {
+    setProctoring('starting');
+    if (visionEngineRef.current) {
+      visionEngineRef.current.dispose();
+      visionEngineRef.current = null;
+    }
+    if (!streamRef.current) {
+      // New stream -> the [showGuidelines, stream] effect starts face analysis.
+      await startCamera();
+    } else {
+      await initVisionAndStream();
+    }
+  };
+
+  const waitForProctoring = () =>
+    new Promise((resolve) => {
+      const tick = () => {
+        if (unmountedRef.current || finishedRef.current) return;
+        if (proctoringStatusRef.current === 'active') resolve();
+        else setTimeout(tick, 300);
+      };
+      tick();
+    });
+
   const getWebSocketUrl = () => {
     const apiBase = process.env.REACT_APP_API_URL || 'http://localhost:8001';
     const normalizedApiBase = apiBase
@@ -869,17 +1011,14 @@ const Interview = () => {
       const socket = new WebSocket(wsUrl);
 
       socket.onopen = () => {
-        setWsStatus('connected');
         console.log('[Interview] WS connected:', wsUrl);
       };
 
       socket.onclose = () => {
-        setWsStatus('disconnected');
         console.warn('[Interview] WS disconnected');
       };
 
       socket.onerror = (event) => {
-        setWsStatus('error');
         console.error('[Interview] WS error:', event);
       };
 
@@ -897,23 +1036,16 @@ const Interview = () => {
       wsRef.current = socket;
     } catch (error) {
       console.error('WebSocket connection failed:', error);
-      setWsStatus('error');
     }
   };
 
   const sendIntelPacketViaHttp = async (packet) => {
     try {
-      const apiBase = process.env.REACT_APP_API_URL || 'http://localhost:8001';
-      const normalizedApiBase = apiBase.replace(/\/$/, '');
-      const apiRoot = normalizedApiBase.endsWith('/api')
-        ? normalizedApiBase
-        : `${normalizedApiBase}/api`;
-
-      await fetch(`${apiRoot}/interview/intel`, {
+      await apiFetch(`${getApiRoot()}/interview/intel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(packet)
-      });
+      }, { retries: 0, silent: true });
     } catch (error) {
       console.error('[Interview] HTTP intel fallback failed:', error);
     }
@@ -921,58 +1053,37 @@ const Interview = () => {
 
   const sendVisionIntelPacket = () => {
     seqRef.current += 1;
-    const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
-    const visible = document.visibilityState === 'visible';
     const snapshot = visionEngineRef.current ? visionEngineRef.current.snapshot() : null;
+    const hasVision = Boolean(snapshot && snapshot.sample_count > 0);
     const audioSnapshot = audioEngineRef.current ? audioEngineRef.current.snapshot() : null;
     const audioChunks = audioEngineRef.current ? audioEngineRef.current.getAndClearChunks() : [];
-    const fallbackAttention = focused && visible ? 0.82 : 0.45;
-    const fallbackEyeContact = focused ? 0.76 : 0.42;
 
+    // Without camera analysis the metrics are null. Nothing is made up.
     const packet = {
       version: 1,
       seq: seqRef.current,
-      session_id: id || 'local-session',
+      session_id: sessionIdRef.current || id || 'local-session',
       timestamp: new Date().toISOString(),
       window_sec: 5,
-      face_count: snapshot ? snapshot.face_count : 1,
-      face_presence_ratio: snapshot ? snapshot.face_presence_ratio : (visible ? 1 : 0.6),
-      gaze_offscreen_ratio: snapshot ? snapshot.gaze_offscreen_ratio : (focused ? 0.2 : 0.62),
-      head_turn_ratio: snapshot ? snapshot.head_turn_ratio : (focused ? 0.25 : 0.55),
-      eye_contact: snapshot ? snapshot.eye_contact : fallbackEyeContact,
-      attention_score: snapshot ? snapshot.attention_score : fallbackAttention,
-      confidence_proxy: snapshot
-        ? snapshot.confidence_proxy
-        : interviewState === 'listening'
-          ? 0.72
-          : 0.66,
-      stress_proxy: snapshot
-        ? snapshot.stress_proxy
-        : interviewState === 'processing'
-          ? 0.48
-          : 0.32,
-      anomaly_flags: snapshot
-        ? snapshot.anomaly_flags
-        : focused
-          ? []
-          : ['offscreen_attention_drop'],
-      quality_score: snapshot ? snapshot.quality_score : (visible ? 0.8 : 0.5),
-      audio_metrics: audioSnapshot || {
-        isSpeaking: false,
-        volumeLevel: 0,
-        detectedSpeakers: 1,
-        silenceDuration: 0,
-        bufferSize: 0,
-        timestamp: Date.now()
-      },
+      face_count: hasVision ? snapshot.face_count : null,
+      face_presence_ratio: hasVision ? snapshot.face_presence_ratio : null,
+      gaze_offscreen_ratio: hasVision ? snapshot.gaze_offscreen_ratio : null,
+      head_turn_ratio: hasVision ? snapshot.head_turn_ratio : null,
+      eye_contact: hasVision ? snapshot.eye_contact : null,
+      attention_score: hasVision ? snapshot.attention_score : null,
+      confidence_proxy: hasVision ? snapshot.confidence_proxy : null,
+      stress_proxy: hasVision ? snapshot.stress_proxy : null,
+      anomaly_flags: hasVision ? snapshot.anomaly_flags : ['proctoring_unavailable'],
+      quality_score: hasVision ? snapshot.quality_score : null,
+      audio_metrics: audioSnapshot,
       audio_chunks_count: audioChunks.length,
       audio_chunks: audioChunks,
       transport_meta: {
-        source: snapshot ? 'frontend_mediapipe' : 'frontend_fallback',
-        vision_ready: visionReady,
+        source: hasVision ? 'frontend_mediapipe' : 'no_vision',
+        vision_ready: hasVision,
         audio_ready: !!audioEngineRef.current,
         audio_chunks_sent: audioChunks.length,
-        ws_status: wsStatus
+        ws_connected: Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN)
       }
     };
 
@@ -1022,13 +1133,19 @@ const Interview = () => {
         return;
       }
       localStorage.setItem('candidate_name', candidateName.trim());
+      finishedRef.current = false;
+      interviewEndingRef.current = false;
       setShowGuidelines(false);
 
       // Enter fullscreen
       setTimeout(() => { enterFullscreen(); }, 100);
 
-      // Initialize agent session
+      // Initialize agent session (this also loads the admin's question count, duration and difficulty)
       const newSessionId = await initializeInterviewSession();
+
+      // Do not begin until the camera and face analysis are running (proctoring fails closed).
+      await waitForProctoring();
+      if (unmountedRef.current || finishedRef.current) return;
 
       // Spoken interviewer intro, then load the first question
       const intro = `Hello ${candidateName.trim()}, welcome to your interview. I'm your AI interviewer today. ` +
@@ -1038,39 +1155,33 @@ const Interview = () => {
       setInterviewState('speaking');
       speak(intro, {
         onEnd: async () => {
-          // Fetch and read the first question after the intro finishes
-          try {
-            currentQuestionRef.current = 1;
-            setCurrentQuestion(1);
-            await fetchNextQuestion(newSessionId, 1);
-          } catch (e) {
-            console.error('Failed to fetch first question:', e);
-          }
+          if (finishedRef.current) return;
+          currentQuestionRef.current = 1;
+          setCurrentQuestion(1);
+          await fetchNextQuestion(newSessionId, 1);
         },
       });
     } catch (error) {
       console.error('Failed to start interview:', error);
-      alert('Failed to start interview. Please try again.');
+      alert(`Could not start the interview: ${friendlyError(error)}`);
       setShowGuidelines(true);
     }
   };
 
+  // Countdown. Reaching zero ends the interview properly (decision saved, camera and microphone released).
   useEffect(() => {
-    if (!showGuidelines) {
-      const timer = setInterval(() => {
-        setTimeLeft((prev) => {
-          if (prev <= 1) {
-            clearInterval(timer);
-            navigate('/candidate/results');
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
+    if (showGuidelines) return undefined;
+    const timer = setInterval(() => {
+      setTimeLeft((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [showGuidelines]);
 
-      return () => clearInterval(timer);
+  useEffect(() => {
+    if (!showGuidelines && timeLeft === 0 && !finishedRef.current && finishInterviewRef.current) {
+      finishInterviewRef.current(false, false);
     }
-  }, [showGuidelines, navigate]);
+  }, [timeLeft, showGuidelines]);
 
   const formatTime = (seconds) => {
     const mins = Math.floor(seconds / 60);
@@ -1078,93 +1189,70 @@ const Interview = () => {
     return `${mins}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const finishInterview = async (dueToViolation = false) => {
-    // Stop any AI speech immediately
-    if (window.speechSynthesis) window.speechSynthesis.cancel();
-    // Stop any speech recognition immediately
-    if (recognizerRef.current) {
-      recognizerRef.current.stop();
-      setIsListening(false);
-    }
-    // Clear any pending silence-based auto-submit timer
-    if (silenceTimerRef.current) {
-      clearTimeout(silenceTimerRef.current);
-      silenceTimerRef.current = null;
-    }
+  // Ends the interview exactly once. Reads refs, so it works from any closure
+  // (timer, tab-switch listener, speech callbacks).
+  const finishInterview = async (dueToViolation = false, completed = true) => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    interviewEndingRef.current = true;
 
-    try {
-      const apiRoot = getApiBase();
-      
-      // Call the decision endpoint to get final evaluation
-      if (sessionId) {
-        await fetch(`${apiRoot}/interview/decision`, {
+    // Release camera, microphone, speech and listeners first.
+    stopAllMedia();
+    setIsListening(false);
+
+    const sid = sessionIdRef.current;
+    if (sid) {
+      try {
+        await apiFetch(`${getApiRoot()}/interview/decision`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            session_id: sessionId,
+            session_id: sid,
             terminated: dueToViolation,
+            completed,
             termination_reason: dueToViolation ? 'Proctoring violations detected' : null,
             violation_count: violationCountRef.current
           })
         });
+      } catch (error) {
+        console.error('[Agent] Decision endpoint error:', error);
       }
-    } catch (error) {
-      console.error('[Agent] Decision endpoint error (non-blocking):', error);
     }
-    
-    // Cleanup resources
-    if (stream) {
-      stream.getTracks().forEach(track => track.stop());
+
+    await exitFullscreen();
+    if (sid) {
+      sessionStorage.setItem('current_session_id', sid);
+      navigate('/candidate/results', { state: { sessionId: sid, terminated: dueToViolation } });
+    } else {
+      navigate('/candidate/dashboard');
     }
-    if (intelIntervalRef.current) {
-      clearInterval(intelIntervalRef.current);
-      intelIntervalRef.current = null;
-    }
-    if (visionEngineRef.current) {
-      visionEngineRef.current.dispose();
-      visionEngineRef.current = null;
-    }
-    if (streamVisionSessionRef.current) {
-      await streamVisionSessionRef.current.disconnect();
-      streamVisionSessionRef.current = null;
-    }
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-    
-    // Store session and navigate to results
-    await exitFullscreen().catch(() => {});
-    sessionStorage.setItem('current_session_id', sessionId);
-    navigate('/candidate/results', {
-      state: { sessionId, terminated: dueToViolation }
-    });
   };
 
   const handleNextQuestion = async () => {
-    try {
-      const current = currentQuestionRef.current;
-      if (current < totalQuestionsFromAgent) {
-        const next = current + 1;
-        currentQuestionRef.current = next;
-        setCurrentQuestion(next);
-        // Fetch next question from agent (pass the fresh number)
-        await fetchNextQuestion(sessionId, next);
-      } else {
-        // All questions done - get decision and navigate to results
-        await finishInterview();
-      }
-    } catch (error) {
-      console.error('Failed to load next question:', error);
-      alert('Failed to load next question. Please try again.');
+    if (finishedRef.current) return;
+    const current = currentQuestionRef.current;
+    if (current < totalQuestionsRef.current) {
+      const next = current + 1;
+      currentQuestionRef.current = next;
+      setCurrentQuestion(next);
+      await fetchNextQuestion(sessionIdRef.current, next);
+    } else {
+      // All questions done - save the decision and open the results
+      await finishInterview(false, true);
     }
   };
 
   const handleEndInterview = async () => {
     if (window.confirm('Are you sure you want to end the interview?')) {
-      await finishInterview();
+      await finishInterview(false, false);
     }
   };
+
+  // Keep the "latest function" refs current so one-time listeners and timers always call the newest code.
+  submitRef.current = submitAnswerToAgent;
+  nextQuestionRef.current = handleNextQuestion;
+  registerViolationRef.current = registerViolation;
+  finishInterviewRef.current = finishInterview;
 
   if (showGuidelines) {
     return (
@@ -1357,15 +1445,44 @@ const Interview = () => {
                     </span>
                   )}
                 </div>
-                <p className="text-white text-xl text-center font-medium leading-relaxed">
-                  {currentQuestionData?.text || questions[currentQuestion - 1] || 'Loading...'}
+                <p className="text-white text-xl text-center font-medium leading-relaxed whitespace-pre-wrap">
+                  {currentQuestionData?.text || 'Loading...'}
                 </p>
               </motion.div>
             )}
           </AnimatePresence>
 
+          {questionError && !isLoadingQuestion && (
+            <div className="bg-red-500/10 border border-red-500/40 rounded-2xl p-4 text-center space-y-3">
+              <p className="text-red-200 text-sm">{questionError}</p>
+              <button
+                type="button"
+                onClick={retryQuestion}
+                className="px-5 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold"
+              >
+                Try again
+              </button>
+            </div>
+          )}
+
+          {submitError && (
+            <div className="bg-red-500/10 border border-red-500/40 rounded-2xl p-4 text-center space-y-3">
+              <p className="text-red-200 text-sm">{submitError}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  const finalAnswer = (answerText + (interimText ? ' ' + interimText : '')).trim();
+                  if (finalAnswer && submitRef.current) submitRef.current(finalAnswer);
+                }}
+                className="px-5 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {/* Answer Input Section */}
-          {!isLoadingQuestion && (
+          {!isLoadingQuestion && currentQuestionData && (
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -1447,7 +1564,7 @@ const Interview = () => {
               <span className="font-medium">End Interview</span>
             </motion.button>
 
-            {!isSavingAnswer && !isLoadingQuestion && (
+            {!isSavingAnswer && !isLoadingQuestion && currentQuestionData && (
               <motion.button
                 whileHover={{ scale: 1.05 }}
                 whileTap={{ scale: 0.95 }}
@@ -1469,6 +1586,39 @@ const Interview = () => {
           </div>
         </motion.div>
       </div>
+
+      {(proctoringStatus === 'starting' || proctoringStatus === 'unavailable') && (
+        <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-gray-900 border border-gray-700 rounded-2xl p-6 text-center space-y-4">
+            {proctoringStatus === 'starting' ? (
+              <>
+                <div className="w-10 h-10 mx-auto border-4 border-purple-400 border-t-transparent rounded-full animate-spin" />
+                <p className="text-white font-medium">Starting proctoring...</p>
+              </>
+            ) : (
+              <>
+                <p className="text-white font-medium">{proctoringMessage || 'Proctoring could not start.'}</p>
+                <div className="flex justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={retryProctoring}
+                    className="px-5 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/candidate/dashboard')}
+                    className="px-5 py-2 bg-gray-800 border border-gray-700 text-white rounded-lg"
+                  >
+                    Leave
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

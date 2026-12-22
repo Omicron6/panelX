@@ -4,54 +4,177 @@ Generates adaptive interview questions based on context and performance
 """
 
 import logging
+import re
 import uuid
 from typing import Dict, List, Optional
 from datetime import datetime
-from .context_builder import call_llm
+from .context_builder import call_llm, LLMUnavailableError
 from ..config import LLM_PROVIDER
 
 logger = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 3
+DUPLICATE_THRESHOLD = 0.75
+
+_INTERROGATIVES = {
+    "what", "how", "why", "when", "where", "which", "who", "whom", "whose",
+    "can", "could", "does", "do", "did", "is", "are", "was", "were",
+    "would", "should", "will", "has", "have",
+}
+
+_LABEL_PREFIXES = [
+    r"(?is)^\s*sure[!,.]?\s*",
+    r"(?is)^\s*here(?:'s| is)\s+(?:your|the|a|an)?\s*(?:\w+\s+)?(?:interview\s+)?question\s*\d*\s*[:\-]?\s*",
+    r"(?is)^\s*write your interview question\s*:\s*",
+    r"(?is)^\s*(?:interview\s+)?question\s*\d*\s*[:\-]\s*",
+    r"(?is)^\s*q\s*\d*\s*[:\-]\s*",
+]
+
+# A line that starts like this (after the question has begun) is commentary, not part of the question.
+_META_LINE_RE = re.compile(
+    r"(?i)^\s*[#>*\-\s]*(?:note|notes|answer|explanation|rationale|this question|these questions|"
+    r"i hope|i've|i have|let me know|please let me know|thank you|thanks|\(?waiting for|"
+    r"is this what|feel free|difficulty\s*:|type\s*:)\b"
+)
+# Commentary glued onto the end of the question on the same line.
+_META_INLINE_RE = re.compile(
+    r"(?is)\s+(?:(?:this|that)\s+(?:question|task|problem)\s+(?:assesses|tests|evaluates|checks|is designed)|"
+    r"let me know|please let me know|i hope this|feel free to)\b.*$"
+)
+_META_PAREN_RE = re.compile(r"(?i)\s*\((?:no coding|waiting|note|answer)[^)]*\)\s*$")
+_REFUSAL_RE = re.compile(
+    r"(?i)\b(i'?m sorry|i cannot|i can'?t (?:help|assist)|as an ai|language model|i am unable|i'm unable)\b"
+)
+_CODE_SPLIT_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)
+# Standalone padding such as "****" or "----" (but not "__init__", "==", "--flag", "**kwargs").
+_PADDING_RE = re.compile(r"(?<!\S)[*\-_=]{3,}(?!\S)")
+
+
+def _tokens(text: str) -> set:
+    return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def is_duplicate(text: str, asked: List[str], threshold: float = DUPLICATE_THRESHOLD) -> bool:
+    """True when `text` is the same as, or a close rephrase of, an already asked question."""
+    new = _tokens(text)
+    if not new:
+        return False
+    for previous in asked or []:
+        old = _tokens(previous)
+        if not old:
+            continue
+        overlap = len(new & old) / len(new | old)
+        if overlap >= threshold:
+            return True
+    return False
+
+
+def _clean_prose(segment: str) -> str:
+    segment = _PADDING_RE.sub(" ", segment)
+    segment = re.sub(r"\*\*(.+?)\*\*", r"\1", segment)  # markdown bold
+    segment = re.sub(r"[ \t]{2,}", " ", segment)
+    return segment
+
+
+def _clean_outside_code(text: str) -> str:
+    """Apply prose cleanup only to the parts that are not code (fences / inline backticks)."""
+    parts = _CODE_SPLIT_RE.split(text)
+    for i in range(0, len(parts), 2):  # even indexes are prose, odd are code
+        parts[i] = _clean_prose(parts[i])
+    return "".join(parts)
+
+
+def extract_question_text(raw: str, is_coding: bool) -> str:
+    """Pull the actual question out of the model's reply without damaging code."""
+    text = (raw or "").strip()
+
+    for pattern in _LABEL_PREFIXES:
+        text = re.sub(pattern, "", text, count=1)
+
+    kept: List[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+        if not in_fence and kept and _META_LINE_RE.match(line):
+            break  # everything after is commentary
+        if not stripped and (not kept or not kept[-1].strip()) and not in_fence:
+            continue  # collapse blank runs
+        kept.append(line.rstrip())
+    text = "\n".join(kept).strip()
+
+    text = _META_PAREN_RE.sub("", text)
+    if "```" not in text:
+        text = _META_INLINE_RE.sub("", text)
+
+    if not is_coding and "```" not in text and "`" not in text:
+        text = re.sub(r"\s*\n\s*", " ", text)  # one-line question
+
+    text = _clean_outside_code(text).strip()
+
+    if len(text) > 1 and text[0] in "\"'“" and text[-1] in "\"'”":
+        text = text[1:-1].strip()
+
+    if text and not is_coding and text[-1] not in "?.!:)`":
+        first = re.match(r"[A-Za-z']+", text)
+        text += "?" if first and first.group(0).lower() in _INTERROGATIVES else "."
+    return text
+
+
+def is_valid_question(text: str) -> bool:
+    if not text or len(text) < 15:
+        return False
+    if _REFUSAL_RE.search(text):
+        return False
+    stripped = text.strip()
+    if (stripped.startswith("<") and stripped.endswith(">")) or (stripped.startswith("[") and stripped.endswith("]")):
+        return False
+    return True
 
 
 def generate_question(
     context: Dict,
     difficulty: str = "medium",
     question_type: str = "technical",
-    previous_evaluations: Optional[List[Dict]] = None
+    previous_evaluations: Optional[List[Dict]] = None,
+    asked_questions: Optional[List[str]] = None,
 ) -> Dict:
     """
     Generates contextual interview question using AI.
-    
+
     Args:
         context: Interview context from build_context
         difficulty: easy/medium/hard
-        question_type: technical/behavioral/scenario
-        previous_evaluations: List of previous answer evaluations for adaptation
-    
+        question_type: theoretical/coding/technical/behavioral/scenario
+        previous_evaluations: previous answer evaluations for adaptation
+        asked_questions: text of questions already asked in this session (never repeated)
+
     Returns:
         Question dictionary with id, text, type, difficulty
+
+    Raises:
+        LLMUnavailableError: the AI failed or produced nothing usable (no canned fallback).
     """
-    
+    difficulty = (difficulty or "medium").lower()
     logger.info(f"Generating {difficulty} {question_type} question...")
-    
-    # Extract context info
+
     role = context.get('role', 'Position')
-    skills = context.get('skills_required', [])
-    gaps = context.get('candidate_gaps', [])
-    focus_areas = context.get('focus_areas', [])
+    skills = context.get('skills_required', []) or []
+    gaps = context.get('candidate_gaps', []) or []
+    focus_areas = context.get('focus_areas', []) or []
     interview_type = context.get('interview_type', 'technical')
     company_type = context.get('company_type', 'startup')
+    asked = [q for q in (asked_questions or []) if q]
 
     company_type_guidance = {
         'mnc': 'Use enterprise-scale scenarios, cross-team collaboration, reliability, and process maturity expectations.',
         'startup': 'Use speed-of-execution, ownership, ambiguity handling, and pragmatic trade-off expectations.',
     }
     company_focus = company_type_guidance.get(
-        company_type,
-        'Balance execution, communication, and role-relevant technical depth.',
+        company_type, 'Balance execution, communication, and role-relevant technical depth.'
     )
-    
-    # Analyze previous performance
+
     performance_context = ""
     if previous_evaluations:
         last_eval = previous_evaluations[-1]
@@ -61,8 +184,7 @@ def generate_question(
             performance_context += "\nLast answer was weak - consider asking follow-up or easier question."
         elif last_eval.get('score', 5) >= 8:
             performance_context += "\nLast answer was strong - candidate is ready for harder questions."
-    
-    # Difficulty guidance — make "easy" genuinely easy (important for demos)
+
     difficulty_guidance = {
         'easy': (
             'VERY EASY. A beginner should be able to answer it. '
@@ -74,32 +196,51 @@ def generate_question(
     }
     diff_note = difficulty_guidance.get(difficulty, difficulty_guidance['medium'])
 
-    # Question-type guidance — theoretical (conceptual) vs coding (write code)
     qtype = (question_type or 'theoretical').lower()
-    if qtype == 'coding':
+    is_coding = qtype == 'coding'
+    if is_coding:
         type_note = (
             'This must be a CODING challenge. Ask the candidate to WRITE actual code '
             'to solve a concrete, self-contained problem relevant to the role. '
             'State the task clearly and what the code should do.'
         )
+    elif qtype == 'behavioral':
+        type_note = (
+            'This must be a BEHAVIORAL question about the candidate\'s past experience '
+            '(for example teamwork, conflict, ownership). No coding.'
+        )
+    elif qtype == 'scenario':
+        type_note = (
+            'This must be a SCENARIO question: describe a realistic work situation and ask '
+            'how the candidate would handle it. No coding.'
+        )
     else:
         type_note = (
             'This must be a THEORETICAL / CONCEPTUAL question. Ask the candidate to '
             'EXPLAIN or DESCRIBE a concept in their own words. Do NOT ask them to write '
-            'any code. No coding, no "implement this" — explanation only.'
+            'any code. No coding, no "implement this" - explanation only.'
         )
 
-    # Build question generation prompt
-    prompt = f"""You are an expert interviewer conducting a {interview_type} interview.
+    avoid_block = ""
+    if asked:
+        recent = [q.strip().replace("\n", " ")[:160] for q in asked[-12:]]
+        avoid_block = (
+            "\n\nALREADY ASKED in this interview. Do NOT repeat or rephrase any of these, "
+            "and pick a different concept:\n" + "\n".join(f"- {q}" for q in recent)
+        )
+
+    def build_prompt(focus_skill: Optional[str]) -> str:
+        focus_line = f"\nFOCUS THIS QUESTION ON: {focus_skill}" if focus_skill else ""
+        return f"""You are an expert interviewer conducting a {interview_type} interview.
 
 ROLE: {role}
 REQUIRED SKILLS: {', '.join(skills)}
 CANDIDATE GAPS: {', '.join(gaps) if gaps else 'None identified'}
 FOCUS AREAS: {', '.join(focus_areas) if focus_areas else 'General assessment'}{performance_context}
-COMPANY TYPE: {company_type}
+COMPANY TYPE: {company_type}{focus_line}
 
-DIFFICULTY: {difficulty.upper()} — {diff_note}
-QUESTION TYPE: {type_note}
+DIFFICULTY: {difficulty.upper()} - {diff_note}
+QUESTION TYPE: {type_note}{avoid_block}
 
 Generate ONE interview question following the DIFFICULTY and QUESTION TYPE rules above.
 - Make it relevant to the role and required skills
@@ -108,161 +249,49 @@ Generate ONE interview question following the DIFFICULTY and QUESTION TYPE rules
 
 Return ONLY the question text, nothing else."""
 
-    try:
-        # Gemma may spend some output tokens on internal reasoning; allow enough
-        # room for the actual question to be returned as well.
-        raw_response = call_llm(prompt, max_tokens=512, temperature=0.8)
+    duplicate_candidate: Optional[str] = None
+    last_problem = "no usable output"
+    question_text: Optional[str] = None
 
-        raw = (raw_response or "").strip()
+    for attempt in range(MAX_ATTEMPTS):
+        focus_skill = skills[(len(asked) + attempt) % len(skills)] if skills else None
+        raw = call_llm(
+            build_prompt(focus_skill),
+            max_tokens=768 if is_coding else 512,
+            temperature=0.8 if attempt == 0 else 0.95,
+        )
+        text = extract_question_text(raw, is_coding)
+        if not is_valid_question(text):
+            last_problem = "model output was not a valid question"
+            logger.warning("Question attempt %d rejected (invalid): %r", attempt + 1, (raw or "")[:120])
+            continue
+        if is_duplicate(text, asked):
+            last_problem = "model repeated an earlier question"
+            duplicate_candidate = duplicate_candidate or text
+            logger.warning("Question attempt %d rejected (duplicate)", attempt + 1)
+            continue
+        question_text = text
+        break
 
-        # 1) Cut everything from the first meta-commentary marker onward.
-        #    The model sometimes appends "Answer:", "### Note", "Let me know...", etc.
-        # Strip leading instruction-echo prefixes the model sometimes adds
-        for prefix in ['Write your interview question:', 'Interview question:',
-                       'Here is your question:', 'Question:', 'Sure!', 'Sure,']:
-            if raw.lower().startswith(prefix.lower()):
-                raw = raw[len(prefix):].strip()
-
-        meta_markers = [
-            '\nanswer:', ' answer:', '### note', '###note', 'let me know',
-            'please let me know', 'i hope this', 'this meets', 'please respond',
-            'no coding required', '(no coding', 'i can assist', 'thank you',
-            'note:', '\n\n*', '\n*', 'is this what', '// your code',
-            'this question assesses', 'this question tests', 'this assesses',
-            'this is a fundamental', 'this evaluates', '(waiting for',
-            'waiting for feedback', 'before proceeding',
-        ]
-        low_raw = raw.lower()
-        cut_at = len(raw)
-        for marker in meta_markers:
-            idx = low_raw.find(marker)
-            if idx != -1:
-                cut_at = min(cut_at, idx)
-        raw = raw[:cut_at].strip()
-
-        # 2) Drop boilerplate lines and join the rest.
-        lines = [ln.strip() for ln in raw.split('\n')]
-        content_lines = []
-        for line in lines:
-            if not line:
-                continue
-            low = line.lower()
-            if (line.startswith('```') or low.startswith('please note') or
-                    low.startswith('here is') or low.startswith('here\'s') or
-                    low.startswith('sure') or low.startswith('explain a key concept') or
-                    low.startswith('note')):
-                continue
-            # "Question:" / "Interview Question:" — keep text after the colon
-            if low.startswith('question:') or low.startswith('interview question'):
-                after = line.split(':', 1)[1].strip() if ':' in line else ''
-                if after:
-                    content_lines.append(after)
-                continue
-            content_lines.append(line)
-
-        joined = ' '.join(content_lines).strip()
-
-        import re as _re
-
-        # 2b) Trim any leading junk before the real question start. Find the first
-        #     occurrence of a typical question opener and cut everything before it.
-        openers = r'(What|How|Why|When|Where|Which|Write|Implement|Create|Describe|Explain|Given|Consider|Design|Can you)\b'
-        opener_match = _re.search(openers, joined)
-        if opener_match and opener_match.start() > 0:
-            # Only trim if there's clearly a junk prefix (a sentence break before it)
-            prefix = joined[:opener_match.start()]
-            if '.' in prefix or ':' in prefix or len(prefix) < 60:
-                joined = joined[opener_match.start():].strip()
-
-        # 3) Prefer the first sentence that ends with '?' (the actual question),
-        #    but keep multi-sentence coding prompts intact.
-        if question_type and question_type.lower() == 'coding':
-            question_text = joined if len(joined) >= 25 else (max(content_lines, key=len) if content_lines else raw)
+    if question_text is None:
+        if duplicate_candidate:
+            # A valid but repeated question is better than failing the interview; flag it.
+            logger.warning("Using a near-duplicate question after %d attempts", MAX_ATTEMPTS)
+            question_text = duplicate_candidate
         else:
-            q_match = _re.search(r'(.+?\?)', joined)
-            if q_match and len(q_match.group(1).strip()) >= 25:
-                question_text = q_match.group(1).strip()
-            elif len(joined) >= 25:
-                question_text = joined
-            elif content_lines:
-                question_text = max(content_lines, key=len)
-            else:
-                question_text = raw
+            raise LLMUnavailableError(f"Could not generate a valid question ({last_problem}).")
 
-        # Clean up the question
-        question_text = question_text.strip()
-        
-        # Remove common prefixes
-        prefixes_to_remove = ['Question:', 'Q:', 'Ask:', 'Interview Question:']
-        for prefix in prefixes_to_remove:
-            if question_text.startswith(prefix):
-                question_text = question_text[len(prefix):].strip()
-        
-        # Remove quotes if present
-        if question_text.startswith('"') or question_text.startswith("'"):
-            question_text = question_text[1:]
-        if question_text.endswith('"') or question_text.endswith("'"):
-            question_text = question_text[:-1]
-        
-        import re
-        # Remove all backticks (code fences and inline)
-        question_text = question_text.replace('```', '').replace('`', '').strip()
-        # Strip runs of filler/padding characters the model sometimes appends
-        question_text = re.sub(r'[\*\-_=]{2,}', ' ', question_text)
-        question_text = re.sub(r'["\']{2,}', '', question_text)
-        # Collapse repeated whitespace created by the cleanup
-        question_text = re.sub(r'\s{2,}', ' ', question_text).strip()
-        # Remove any leading/trailing stray quote/asterisk/backtick leftovers
-        question_text = question_text.strip('"\'*` ').strip()
-        # Tidy floating punctuation
-        question_text = re.sub(r'\s+([?.!])', r'\1', question_text)
-        # Ensure question ends with a single ? (strip trailing . ! ? first)
-        question_text = question_text.rstrip('?.! `').strip()
-        if question_text:
-            question_text += '?'
-        
-        # Fallback if question is still too short or invalid
-        if len(question_text) < 20 or question_text == '?':
-            # Extract from code blocks or use a fallback
-            if '```' in raw_response:
-                # Try to extract from code block
-                code_match = raw_response.split('```')
-                if len(code_match) > 1:
-                    question_text = f"Can you implement the following: {code_match[1].strip()}?"
-            else:
-                # Use a simple fallback based on context
-                if gaps:
-                    question_text = f"Can you explain your experience with {gaps[0]} and how you would use it in this role?"
-                else:
-                    question_text = f"Can you describe your experience with {skills[0] if skills else 'relevant technologies'} in detail?"
-        
-        question = {
-            "id": str(uuid.uuid4()),
-            "question": question_text,
-            "text": question_text,  # alias for frontend/results compatibility
-            "type": question_type,
-            "difficulty": difficulty,
-            "generated_at": datetime.utcnow().isoformat(),
-            "context_role": role,
-            "company_type": company_type,
-            "generation_source": LLM_PROVIDER
-        }
-        
-        logger.info(f"Question generated: {question['id'][:8]}...")
-        return question
-        
-    except Exception as e:
-        logger.error(f"Error generating question: {e}")
-        # Fallback question
-        _fallback_text = f"Can you tell me about your experience with {skills[0] if skills else 'relevant technologies'}?"
-        return {
-            "id": str(uuid.uuid4()),
-            "question": _fallback_text,
-            "text": _fallback_text,  # alias for frontend/results compatibility
-            "type": question_type,
-            "difficulty": difficulty,
-            "generated_at": datetime.utcnow().isoformat(),
-            "company_type": company_type,
-            "generation_source": "fallback",
-            "error": str(e)
-        }
+    question = {
+        "id": str(uuid.uuid4()),
+        "question": question_text,
+        "text": question_text,  # alias for frontend/results compatibility
+        "type": question_type,
+        "difficulty": difficulty,
+        "generated_at": datetime.utcnow().isoformat(),
+        "context_role": role,
+        "company_type": company_type,
+        "generation_source": LLM_PROVIDER
+    }
+
+    logger.info(f"Question generated: {question['id'][:8]}...")
+    return question

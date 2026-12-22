@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import { Users, ExternalLink, Copy, Clock, ListChecks } from 'lucide-react';
+import { apiFetch } from '@/lib/api';
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
@@ -15,7 +16,7 @@ const Sessions = () => {
     const loadSessions = async () => {
       try {
         setIsLoading(true);
-        const response = await fetch(`${apiRoot}/interview/sessions?limit=50`);
+        const response = await apiFetch(`${apiRoot}/interview/sessions?limit=50`);
         const data = await response.json();
         if (!response.ok) {
           throw new Error(data.detail || 'Unable to fetch sessions');

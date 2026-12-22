@@ -1,4 +1,4 @@
-import React, { Suspense } from 'react';
+import React, { Suspense, useEffect } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import '@/App.css';
 import HeroSection from '@/components/HeroSection';
@@ -24,6 +24,8 @@ import CandidateDashboard from '@/pages/candidate/CandidateDashboard';
 import Interviews from '@/pages/candidate/Interviews';
 import Interview from '@/pages/candidate/Interview';
 import CandidateResults from '@/pages/candidate/CandidateResults';
+import ServerWakeBanner from '@/components/ServerWakeBanner';
+import { warmUpServer } from '@/lib/api';
 
 const LandingPage = () => {
   return (
@@ -46,8 +48,14 @@ const LandingPage = () => {
 };
 
 function App() {
+  // Wake the (free-tier) backend as soon as anyone opens the site.
+  useEffect(() => {
+    warmUpServer();
+  }, []);
+
   return (
     <BrowserRouter>
+      <ServerWakeBanner />
       <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
