@@ -52,9 +52,9 @@ const Navbar = () => {
             whileHover={{ scale: 1.05 }}
             whileTap={{ scale: 0.95 }}
             className="px-8 py-3 rounded-full font-bold text-sm tracking-wider text-white bg-gradient-to-r from-purple-600 to-blue-500 hover:shadow-lg transition-all"
-            data-testid="navbar-book-demo-btn"
+            data-testid="navbar-login-btn"
           >
-            BOOK DEMO
+            LOGIN
           </motion.button>
         </Link>
       </div>
