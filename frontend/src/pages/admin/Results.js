@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Search, Eye, FileText } from 'lucide-react';
-import { useSearchParams } from 'react-router-dom';
+import { Search, Eye, FileText, ArrowLeft } from 'lucide-react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { apiFetch } from '@/lib/api';
 import { displayName } from '@/lib/candidateName';
 
@@ -30,6 +30,7 @@ const formatDuration = (start, end) => {
 
 const Results = () => {
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const [searchTerm, setSearchTerm] = useState('');
   const [sessions, setSessions] = useState([]);
   const [selectedSession, setSelectedSession] = useState(null);
@@ -60,7 +61,8 @@ const Results = () => {
   }, []);
 
   const requestedId = searchParams.get('session');
-  const activeId = sessions.some((session) => session.id === requestedId) ? requestedId : sessions[0]?.id;
+  // The page opens on the list of all reports; a report is shown only after clicking it (?session=id).
+  const activeId = requestedId && sessions.some((session) => session.id === requestedId) ? requestedId : null;
 
   useEffect(() => {
     if (!activeId) {
@@ -86,21 +88,22 @@ const Results = () => {
     return () => { active = false; };
   }, [activeId]);
 
-  // After "Report" is clicked, bring the report (shown above the list) into view.
+  // When a report opens, start at its top.
   useEffect(() => {
     if (scrollOnLoadRef.current && selectedSession && reportRef.current) {
       scrollOnLoadRef.current = false;
-      reportRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      reportRef.current.scrollIntoView({ behavior: 'auto', block: 'start' });
     }
   }, [selectedSession]);
 
   const openReport = (sessionId) => {
     scrollOnLoadRef.current = true;
-    setSearchParams({ session: sessionId });
-    if (sessionId === selectedSession?.id && reportRef.current) {
-      scrollOnLoadRef.current = false;
-      reportRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    setSearchParams({ session: sessionId }); // adds a history entry, so the browser Back button returns to the list
+  };
+
+  const backToList = () => {
+    if (window.history.state && window.history.state.idx > 0) navigate(-1);
+    else setSearchParams({});
   };
 
   const candidates = useMemo(() => {
@@ -178,11 +181,21 @@ const Results = () => {
         </div>
       </div>
 
-      {loadingReport && (
+      {activeId && (
+        <button
+          type="button"
+          onClick={backToList}
+          className="inline-flex items-center gap-2 rounded-lg border border-gray-700 bg-gray-800/60 px-4 py-2 text-sm font-semibold text-white hover:border-purple-500"
+        >
+          <ArrowLeft className="h-4 w-4" /> Back to all reports
+        </button>
+      )}
+
+      {activeId && (loadingReport || selectedSession?.id !== activeId) && (
         <p className="text-sm text-purple-300">Loading report…</p>
       )}
 
-      {selectedSession ? (
+      {activeId && selectedSession && selectedSession.id === activeId ? (
         <motion.section
           ref={reportRef}
           key={selectedSession.id}
@@ -326,6 +339,7 @@ const Results = () => {
 
       {error ? <p className="text-red-400">{error}</p> : null}
 
+      {!activeId && (<>
       <div className="flex items-center space-x-4">
         <div className="flex-1 relative">
           <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
@@ -423,6 +437,7 @@ const Results = () => {
           </table>
         </div>
       </motion.div>
+      </>)}
     </div>
   );
 };
