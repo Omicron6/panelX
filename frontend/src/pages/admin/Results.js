@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Search, Eye, FileText } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
@@ -34,7 +34,11 @@ const Results = () => {
   const [sessions, setSessions] = useState([]);
   const [selectedSession, setSelectedSession] = useState(null);
   const [error, setError] = useState('');
+  const [loadingReport, setLoadingReport] = useState(false);
+  const reportRef = useRef(null);
+  const scrollOnLoadRef = useRef(false);
 
+  // The list is loaded once; clicking "Report" only loads that one session.
   useEffect(() => {
     const load = async () => {
       try {
@@ -43,35 +47,61 @@ const Results = () => {
         if (!sessionResponse.ok) {
           throw new Error(sessionData.detail || 'Unable to fetch sessions');
         }
-
-        const loadedSessions = (sessionData.sessions || []).filter((session) =>
+        setSessions((sessionData.sessions || []).filter((session) =>
           session.status === 'completed'
           && session.final_decision
           && session.final_decision.decision !== 'Incomplete',
-        );
-        setSessions(loadedSessions);
-
-        const requested = searchParams.get('session');
-        const activeId = loadedSessions.some((session) => session.id === requested)
-          ? requested
-          : loadedSessions[0]?.id;
-        if (activeId) {
-          const detailsResponse = await apiFetch(`${apiRoot}/interview/session/${activeId}`);
-          const detailsData = await detailsResponse.json();
-          if (!detailsResponse.ok) {
-            throw new Error(detailsData.detail || 'Unable to fetch selected session');
-          }
-          setSelectedSession(detailsData);
-        } else {
-          setSelectedSession(null);
-        }
+        ));
       } catch (err) {
         setError(err.message || 'Failed to load results data.');
       }
     };
-
     load();
-  }, [searchParams]);
+  }, []);
+
+  const requestedId = searchParams.get('session');
+  const activeId = sessions.some((session) => session.id === requestedId) ? requestedId : sessions[0]?.id;
+
+  useEffect(() => {
+    if (!activeId) {
+      setSelectedSession(null);
+      return undefined;
+    }
+    let active = true;
+    (async () => {
+      setLoadingReport(true);
+      try {
+        const detailsResponse = await apiFetch(`${apiRoot}/interview/session/${activeId}`);
+        const detailsData = await detailsResponse.json();
+        if (!detailsResponse.ok) {
+          throw new Error(detailsData.detail || 'Unable to fetch selected session');
+        }
+        if (active) setSelectedSession(detailsData);
+      } catch (err) {
+        if (active) setError(err.message || 'Failed to load the report.');
+      } finally {
+        if (active) setLoadingReport(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [activeId]);
+
+  // After "Report" is clicked, bring the report (shown above the list) into view.
+  useEffect(() => {
+    if (scrollOnLoadRef.current && selectedSession && reportRef.current) {
+      scrollOnLoadRef.current = false;
+      reportRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [selectedSession]);
+
+  const openReport = (sessionId) => {
+    scrollOnLoadRef.current = true;
+    setSearchParams({ session: sessionId });
+    if (sessionId === selectedSession?.id && reportRef.current) {
+      scrollOnLoadRef.current = false;
+      reportRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const candidates = useMemo(() => {
     return sessions.map((session) => {
@@ -148,8 +178,14 @@ const Results = () => {
         </div>
       </div>
 
+      {loadingReport && (
+        <p className="text-sm text-purple-300">Loading report…</p>
+      )}
+
       {selectedSession ? (
         <motion.section
+          ref={reportRef}
+          key={selectedSession.id}
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           className="space-y-6 bg-gray-800/50 backdrop-blur-xl border border-gray-700 rounded-2xl p-6"
@@ -371,7 +407,7 @@ const Results = () => {
                     <div className="flex justify-center">
                       <motion.button
                         type="button"
-                        onClick={() => setSearchParams({ session: candidate.id })}
+                        onClick={() => openReport(candidate.id)}
                         whileHover={{ scale: 1.05 }}
                         whileTap={{ scale: 0.95 }}
                         className="inline-flex items-center gap-2 rounded-lg bg-purple-600 px-3 py-2 text-sm font-semibold text-white transition-all hover:bg-purple-700"
