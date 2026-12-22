@@ -145,10 +145,12 @@ const CreateSession = () => {
             session_id: startData.session_id,
             difficulty: DIFFICULTY_MAP[formData.difficulty] || 'medium',
             question_type: formData.interviewType,
+            // Stored for the interview: the candidate is asked exactly these questions, in order.
+            // The server picks the question type from the session difficulty.
+            pregenerate: true,
           }),
         });
-        // Sample questions are only for the admin's overview (candidates get fresh live questions),
-        // so if the AI is unavailable stop here instead of retrying every remaining question.
+        // If the AI is unavailable, stop here; the interview generates any missing questions live.
         if (!questionResponse.ok) break;
       }
 

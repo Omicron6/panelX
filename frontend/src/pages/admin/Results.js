@@ -3,36 +3,23 @@ import { motion } from 'framer-motion';
 import { Search, Eye, FileText } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import { apiFetch } from '@/lib/api';
+import { displayName } from '@/lib/candidateName';
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
-const MOCK_CANDIDATE_NAMES = ['Alex Morgan', 'Jordan Lee', 'Taylor Reed', 'Casey Brooks', 'Riley Parker'];
-
-const mockCandidateName = (sessionId = '') => {
-  const stableIndex = Array.from(sessionId).reduce((sum, character) => sum + character.charCodeAt(0), 0);
-  return MOCK_CANDIDATE_NAMES[stableIndex % MOCK_CANDIDATE_NAMES.length];
+// Only questions that were actually put to the candidate (or answered) belong to the interview.
+// Questions pre-generated but never asked are not counted.
+const askedQuestions = (session) => {
+  const answeredIds = new Set((session?.evaluations || []).map((e) => e.question_id));
+  return (session?.questions || []).filter((q) => q.asked === true || answeredIds.has(q.id));
 };
 
-// Demo sessions (no real candidate name) get a stable random outcome so the list
-// shows a mix of Shortlisted and Rejected. Sessions with a real candidate keep their real result.
-const isDemoSession = (session) => {
-  const name = (session?.candidate_name || '').trim();
-  return session?.candidate_name_source !== 'candidate' && !name.includes('@');
+// Total = the interview's question count; old sessions without settings fall back to asked questions.
+const questionTotal = (session) => {
+  const answered = (session?.evaluations || []).length;
+  const configured = Number(session?.settings?.question_count) || 0;
+  return Math.max(configured || askedQuestions(session).length, answered);
 };
-
-const demoOutcome = (sessionId = '') => {
-  const hash = Array.from(sessionId).reduce((acc, character, index) => (acc * 31 + character.charCodeAt(0) * (index + 7)) % 1000003, 17);
-  const shortlisted = hash % 2 === 0;
-  const score = shortlisted ? 7 + (hash % 23) / 10 : 2.5 + (hash % 31) / 10; // 7.0-9.2 or 2.5-5.5
-  return { decision: shortlisted ? 'Shortlisted' : 'Rejected', final_score: Math.round(score * 100) / 100 };
-};
-
-const withDemoOutcome = (session) => {
-  const decision = session?.final_decision || {};
-  if (!session || !isDemoSession(session) || decision.disqualified) return decision;
-  return { ...decision, ...demoOutcome(session.id) };
-};
-
 const formatDuration = (start, end) => {
   const elapsed = new Date(end).getTime() - new Date(start).getTime();
   if (!Number.isFinite(elapsed) || elapsed < 0) return '—';
@@ -51,7 +38,7 @@ const Results = () => {
   useEffect(() => {
     const load = async () => {
       try {
-        const sessionResponse = await apiFetch(`${apiRoot}/interview/sessions?limit=30`);
+        const sessionResponse = await apiFetch(`${apiRoot}/interview/sessions?limit=100`);
         const sessionData = await sessionResponse.json();
         if (!sessionResponse.ok) {
           throw new Error(sessionData.detail || 'Unable to fetch sessions');
@@ -94,19 +81,13 @@ const Results = () => {
         : 0;
 
       const proctoring = session.proctoring || {};
-      const decision = withDemoOutcome(session);
+      const decision = session.final_decision || {};
       const status = decision.decision || 'Completed';
 
-      const emailOrName = (session.candidate_name || '').trim();
-      // Older admin-created sessions stored the job role in candidate_name.
-      // Trust only names explicitly supplied by a candidate (or existing account emails).
-      const candidateName = session.candidate_name_source === 'candidate'
-        ? emailOrName
-        : (emailOrName.includes('@') ? emailOrName.split('@')[0] : mockCandidateName(session.id));
 
       return {
         id: session.id,
-        name: candidateName,
+        name: displayName(session),
         jobDescription: session.context?.job_description || session.context?.role || '—',
         score: decision.final_score ?? overallScore,
         status,
@@ -117,7 +98,7 @@ const Results = () => {
         technical: overallScore,
         behavioral: session.behavior_analysis?.behavior_score ?? null,
         answeredCount: evals.length,
-        questionCount: session.questions?.length || 0,
+        questionCount: questionTotal(session),
       };
     });
   }, [sessions]);
@@ -131,17 +112,13 @@ const Results = () => {
   );
 
   const reportEvaluations = selectedSession?.evaluations || [];
-  const reportQuestions = selectedSession?.questions || [];
-  const reportDecision = withDemoOutcome(selectedSession);
+  const reportQuestions = askedQuestions(selectedSession);
+  const reportDecision = selectedSession?.final_decision || {};
   const reportBehavior = selectedSession?.behavior_analysis || {};
   const answerAverage = reportEvaluations.length
     ? Math.round((reportEvaluations.reduce((total, evaluation) => total + (Number(evaluation.score) || 0), 0) / reportEvaluations.length) * 10) / 10
     : null;
-  const reportCandidateName = selectedSession?.candidate_name_source === 'candidate'
-    ? selectedSession?.candidate_name
-    : (selectedSession?.candidate_name?.includes('@')
-      ? selectedSession.candidate_name.split('@')[0]
-      : mockCandidateName(selectedSession?.id));
+  const reportCandidateName = selectedSession ? displayName(selectedSession) : '';
 
   const getStatusColor = (status) => {
     const value = status.toLowerCase();
@@ -197,7 +174,7 @@ const Results = () => {
               { label: 'Final Score', value: `${reportDecision.final_score ?? answerAverage ?? '—'}${reportDecision.final_score != null || answerAverage != null ? ' / 10' : ''}` },
               { label: 'Answer Average', value: answerAverage == null ? '—' : `${answerAverage} / 10` },
               { label: 'Behavior Score', value: reportBehavior.behavior_score == null ? '—' : `${reportBehavior.behavior_score} / 10` },
-              { label: 'Questions Answered', value: `${reportEvaluations.length} / ${reportQuestions.length}` },
+              { label: 'Questions Answered', value: `${reportEvaluations.length} / ${questionTotal(selectedSession)}` },
             ].map((stat) => (
               <div key={stat.label} className="rounded-xl border border-gray-700 bg-gray-900/60 p-4">
                 <p className="text-xs font-semibold uppercase tracking-wide text-gray-400">{stat.label}</p>

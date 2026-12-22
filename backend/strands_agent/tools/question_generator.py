@@ -163,6 +163,32 @@ def is_valid_question(text: str) -> bool:
     return True
 
 
+_PROGRAMMING_WORDS = re.compile(
+    r"(?i)\b(python|java|javascript|typescript|c\+\+|c#|golang|rust|ruby|php|kotlin|swift|scala|sql|"
+    r"react|angular|vue|node|django|flask|fastapi|spring|html|css|developer|programmer|programming|coding|"
+    r"software|backend|frontend|full[- ]?stack|devops|data structures?|algorithms?|api|engineer)\b"
+)
+_PRACTICAL_TYPES = {"coding", "scenario", "practical", "numerical"}
+
+
+def is_programming_role(role: str, skills: Optional[List[str]] = None) -> bool:
+    """True when the role or skills are about writing software."""
+    text = " ".join([role or ""] + [str(s) for s in (skills or [])])
+    return bool(_PROGRAMMING_WORDS.search(text))
+
+
+def effective_question_type(difficulty: str, role: str, skills: Optional[List[str]], index: int, total: int) -> str:
+    """Question type decided by the server.
+
+    easy: every question is theory. medium/hard: theory, except the last question, which is
+    a small coding task for programming roles and a practical / numerical task otherwise.
+    """
+    difficulty = (difficulty or "easy").lower()
+    if difficulty == "easy" or total < 2 or index < total - 1:
+        return "theoretical"
+    return "coding" if is_programming_role(role, skills) else "scenario"
+
+
 def generate_question(
     context: Dict,
     difficulty: str = "medium",
@@ -218,9 +244,9 @@ def generate_question(
 
     difficulty_guidance = {
         'easy': (
-            'VERY EASY. A beginner should be able to answer it. '
-            'Ask about a single fundamental concept in one short sentence. '
-            'No multi-part questions, no complex scenarios.'
+            'VERY EASY, for a fresher. Ask about ONE basic idea in one short sentence, in everyday words. '
+            'It must be answerable in 2-3 spoken sentences. No multi-part questions, no "and why/how" add-ons, '
+            'no tools-specific trivia, no scenarios, no code.'
         ),
         'medium': 'Moderate difficulty. Requires solid working knowledge and some detail.',
         'hard': 'Challenging. Requires deep expertise, trade-offs, and real-world experience.',
@@ -228,12 +254,17 @@ def generate_question(
     diff_note = difficulty_guidance.get(difficulty, difficulty_guidance['medium'])
 
     qtype = (question_type or 'theoretical').lower()
+    if difficulty == 'easy' and qtype in _PRACTICAL_TYPES:
+        qtype = 'theoretical'  # easy interviews are theory only
+    if qtype == 'coding' and not is_programming_role(role, skills):
+        qtype = 'scenario'  # non-programming roles get a practical task instead of code
+    question_type = qtype
     is_coding = qtype == 'coding'
     if is_coding:
         type_note = (
-            'This must be a CODING challenge. Ask the candidate to WRITE actual code '
-            'to solve a concrete, self-contained problem relevant to the role. '
-            'State the task clearly and what the code should do.'
+            'This must be a SMALL CODING task. Ask the candidate to write a short function '
+            '(about 3-8 lines) that solves one simple, self-contained problem relevant to the role. '
+            'State the task clearly in one or two sentences.'
         )
     elif qtype == 'behavioral':
         type_note = (
@@ -242,8 +273,8 @@ def generate_question(
         )
     elif qtype == 'scenario':
         type_note = (
-            'This must be a SCENARIO question: describe a realistic work situation and ask '
-            'how the candidate would handle it. No coding.'
+            'This must be a PRACTICAL question for this role: a short realistic task, scenario or simple '
+            'numerical / calculation problem, and ask how the candidate would do it. No coding.'
         )
     else:
         type_note = (
@@ -251,6 +282,11 @@ def generate_question(
             'EXPLAIN or DESCRIBE a concept in their own words. Do NOT ask them to write '
             'any code. No coding, no "implement this" - explanation only.'
         )
+        if difficulty == 'easy':
+            type_note += (
+                ' Keep it to ONE plain question such as "What is X?" or "What does X do?". '
+                'Do not add a second part like "and why is it important" or "and how is it used".'
+            )
 
     avoid_block = ""
     if asked:

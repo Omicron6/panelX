@@ -111,9 +111,9 @@ Be balanced and constructive."""
         # Fallback summary
         if final_score >= 8:
             performance = "exceptional"
-        elif final_score >= 7:
+        elif final_score >= PASS_THRESHOLD:
             performance = "strong"
-        elif final_score >= 5:
+        elif final_score >= MAYBE_THRESHOLD:
             performance = "adequate"
         else:
             performance = "needs improvement"
