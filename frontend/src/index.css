@@ -94,3 +94,57 @@
 .app-dark p {
   line-height: 1.65;
 }
+
+/* ---------- Light mode for admin and candidate pages (bulb toggle in the sidebar) ---------- */
+.app-light {
+  background-image: linear-gradient(135deg, #f7f5ff 0%, #eef2ff 50%, #f8fafc 100%) !important;
+  color: #1f2937;
+}
+/* Panels, cards, sidebar, inputs */
+.app-light [class*="bg-gray-800"],
+.app-light [class*="bg-gray-900"],
+.app-light [class*="bg-black/"] {
+  background-color: rgba(255, 255, 255, 0.88) !important;
+}
+.app-light [class*="border-gray-6"],
+.app-light [class*="border-gray-7"],
+.app-light [class*="border-gray-8"] {
+  border-color: #e2e4ee !important;
+}
+.app-light aside {
+  box-shadow: 1px 0 0 #e2e4ee, 4px 0 24px rgba(91, 63, 207, 0.06);
+}
+.app-light [class*="rounded-2xl"][class*="border"] {
+  box-shadow: 0 4px 20px rgba(91, 63, 207, 0.07);
+}
+/* Text */
+.app-light .text-white { color: #111827; }
+.app-light .text-gray-200 { color: #1f2937; }
+.app-light .text-gray-300 { color: #374151; }
+.app-light .text-gray-400 { color: #4b5563; }
+.app-light .text-gray-500 { color: #6b7280; }
+.app-light .text-slate-300 { color: #334155; }
+.app-light .text-purple-300, .app-light .text-purple-400 { color: #6d28d9; }
+.app-light .text-indigo-300 { color: #4338ca; }
+.app-light .text-blue-300, .app-light .text-blue-400 { color: #1d4ed8; }
+.app-light .text-sky-200, .app-light .text-sky-300 { color: #0369a1; }
+.app-light .text-emerald-300, .app-light .text-green-300, .app-light .text-green-400 { color: #047857; }
+.app-light .text-orange-300, .app-light .text-orange-400 { color: #c2410c; }
+.app-light .text-yellow-300, .app-light .text-yellow-400 { color: #a16207; }
+.app-light .text-red-200, .app-light .text-red-300, .app-light .text-red-400 { color: #b91c1c; }
+.app-light .hover\:text-white:hover { color: #111827; }
+.app-light .hover\:bg-gray-800\/50:hover { background-color: #ede9fe !important; }
+/* Keep white text on coloured buttons, active nav, avatars and stat icons */
+.app-light [class*="bg-gradient-to"] .text-white,
+.app-light [class*="bg-gradient-to"].text-white,
+.app-light [class*="bg-purple-6"].text-white,
+.app-light [class*="bg-purple-6"] .text-white,
+.app-light [class*="bg-red-6"].text-white,
+.app-light [class*="bg-green-6"].text-white {
+  color: #ffffff;
+}
+.app-light input::placeholder,
+.app-light textarea::placeholder { color: #9ca3af; }
+.app-light select option { background: #ffffff; color: #111827; }
+.app-light h1 { text-shadow: none; }
+.app-light ::-webkit-scrollbar-track { background: #eef0f6; }

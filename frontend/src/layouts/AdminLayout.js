@@ -2,11 +2,13 @@ import React, { useState } from 'react';
 import { Link, useLocation, Outlet, useNavigate, Navigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { LayoutDashboard, Plus, FolderOpen, BarChart3, ListChecks, LogOut, Menu, X } from 'lucide-react';
+import { useThemeMode, ThemeToggle } from '@/lib/theme';
 
 const AdminLayout = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const { isLight, toggle } = useThemeMode();
 
   if (!localStorage.getItem('auth_token') || localStorage.getItem('user_type') !== 'admin') {
     return <Navigate to="/login" replace />;
@@ -21,7 +23,7 @@ const AdminLayout = () => {
   ];
 
   return (
-    <div className="app-dark flex h-screen bg-gradient-to-br from-[#0b0b14] via-[#1a1033] to-[#0b0b14]" data-testid="admin-layout">
+    <div className={`${isLight ? 'app-light' : 'app-dark'} flex h-screen bg-gradient-to-br from-[#0b0b14] via-[#1a1033] to-[#0b0b14]`} data-testid="admin-layout">
       {/* Sidebar */}
       <motion.aside
         initial={{ x: -300 }}
@@ -72,6 +74,8 @@ const AdminLayout = () => {
               <p className="text-white font-bold text-sm">{localStorage.getItem('user_email')?.split('@')[0] || 'Admin'}</p>
               <p className="text-gray-400 text-xs">{localStorage.getItem('user_email') || 'admin@panelx.com'}</p>
             </div>
+            <div className="flex items-center gap-2">
+            <ThemeToggle isLight={isLight} onToggle={toggle} />
             <button
               onClick={() => {
                 localStorage.removeItem('auth_token');
@@ -83,6 +87,7 @@ const AdminLayout = () => {
             >
               <LogOut className="w-5 h-5" />
             </button>
+            </div>
           </div>
         </div>
       </motion.aside>

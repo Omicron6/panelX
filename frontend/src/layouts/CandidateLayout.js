@@ -2,10 +2,12 @@ import React from 'react';
 import { Link, useLocation, Outlet, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { Home, FileText, BarChart2, LogOut } from 'lucide-react';
+import { useThemeMode, ThemeToggle } from '@/lib/theme';
 
 const CandidateLayout = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  const { isLight, toggle } = useThemeMode();
 
   const navigation = [
     { name: 'Dashboard', path: '/candidate/dashboard', icon: Home },
@@ -14,7 +16,7 @@ const CandidateLayout = () => {
   ];
 
   return (
-    <div className="app-dark flex h-screen bg-gradient-to-br from-[#0b0b14] via-[#0f1a33] to-[#0b0b14]" data-testid="candidate-layout">
+    <div className={`${isLight ? 'app-light' : 'app-dark'} flex h-screen bg-gradient-to-br from-[#0b0b14] via-[#0f1a33] to-[#0b0b14]`} data-testid="candidate-layout">
       {/* Sidebar */}
       <motion.aside
         initial={{ x: -300 }}
@@ -65,6 +67,8 @@ const CandidateLayout = () => {
               <p className="text-white font-bold text-sm">{localStorage.getItem('user_email')?.split('@')[0] || 'Candidate'}</p>
               <p className="text-gray-400 text-xs">{localStorage.getItem('user_email') || 'candidate@email.com'}</p>
             </div>
+            <div className="flex items-center gap-2">
+            <ThemeToggle isLight={isLight} onToggle={toggle} />
             <button
               onClick={() => {
                 localStorage.removeItem('auth_token');
@@ -76,6 +80,7 @@ const CandidateLayout = () => {
             >
               <LogOut className="w-5 h-5" />
             </button>
+            </div>
           </div>
         </div>
       </motion.aside>
