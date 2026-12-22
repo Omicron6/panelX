@@ -6,6 +6,7 @@ import { createVisionIntelEngine } from '@/lib/visionIntelEngine';
 import { createAudioIntelEngine } from '@/lib/audioIntelEngine';
 import { speak, speakWarning, evaluateProctorWarning, getWarningForFlag, createSpeechRecognizer, isSpeechRecognitionSupported, toSpeakableText } from '@/lib/proctorUtils';
 import { apiFetch, getApiRoot } from '@/lib/api';
+import { rememberMySession } from '@/lib/candidateName';
 
 const MAX_VIOLATIONS = 3;
 
@@ -1169,6 +1170,7 @@ const Interview = () => {
 
       // Initialize agent session (this also loads the admin's question count, duration and difficulty)
       const newSessionId = await initializeInterviewSession();
+      rememberMySession(newSessionId);
 
       // Do not begin until the camera and face analysis are running (proctoring fails closed).
       await waitForProctoring();

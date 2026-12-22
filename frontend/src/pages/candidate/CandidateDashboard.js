@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import { Award, TrendingUp, Clock, Calendar, Play, Loader } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { isMySession } from '@/lib/candidateName';
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
@@ -31,12 +32,13 @@ const CandidateDashboard = () => {
   // Only in-progress sessions can still be taken; everything else (completed, terminated, ended early) is finished
   const isOpen = (s) => (s.status || 'in_progress') === 'in_progress';
   const available = sessions.filter(isOpen);
-  const completed = sessions.filter((s) => !isOpen(s));
+  // Finished interviews: only this candidate's own (never other candidates' results).
+  const completed = sessions.filter((s) => !isOpen(s) && isMySession(s));
 
   const stats = [
     { label: 'Available Interviews', value: String(available.length), icon: Calendar, color: 'from-purple-600 to-purple-400' },
     { label: 'Completed', value: String(completed.length), icon: Award, color: 'from-blue-600 to-blue-400' },
-    { label: 'Total Sessions', value: String(sessions.length), icon: Clock, color: 'from-green-600 to-green-400' },
+    { label: 'Total Sessions', value: String(available.length + completed.length), icon: Clock, color: 'from-green-600 to-green-400' },
   ];
 
   const roleOf = (s) => {

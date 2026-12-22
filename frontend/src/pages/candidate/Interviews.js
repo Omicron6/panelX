@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import { Clock, Briefcase, Target, Play, Loader, AlertCircle } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { isMySession } from '@/lib/candidateName';
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
@@ -15,10 +16,11 @@ const Interviews = () => {
   useEffect(() => {
     const fetchSessions = async () => {
       try {
-        const response = await apiFetch(`${apiRoot}/interview/sessions?limit=20`);
+        const response = await apiFetch(`${apiRoot}/interview/sessions?limit=100`);
         if (!response.ok) throw new Error('Failed to fetch sessions');
         const data = await response.json();
-        setSessions(data.sessions || []);
+        // Open interviews anyone can take, plus this candidate's own finished ones (not other candidates').
+        setSessions((data.sessions || []).filter((s) => (s.status || 'in_progress') === 'in_progress' || isMySession(s)));
       } catch (err) {
         console.error('Failed to fetch sessions:', err);
         setError('Could not load interview sessions.');
