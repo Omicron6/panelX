@@ -5,6 +5,7 @@ Analyzes job description and candidate resume to build interview context
 
 import logging
 import re
+import time
 import requests
 import boto3
 from typing import Dict, List
@@ -27,6 +28,20 @@ class LLMUnavailableError(RuntimeError):
 
 
 def call_llm(prompt: str, max_tokens: int = MAX_TOKENS, temperature: float = TEMPERATURE) -> str:
+    """Call the LLM, retrying a couple of times on transient failures
+    (empty replies, rate limits, timeouts) before giving up."""
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        try:
+            return _call_llm_once(prompt, max_tokens, temperature)
+        except LLMUnavailableError as exc:
+            if attempt == attempts or "not configured" in str(exc):
+                raise
+            logger.warning("LLM attempt %d/%d failed, retrying: %s", attempt, attempts, exc)
+            time.sleep(1.5 * attempt)
+
+
+def _call_llm_once(prompt: str, max_tokens: int = MAX_TOKENS, temperature: float = TEMPERATURE) -> str:
     """Generate text with a selected provider, or fail over in auto mode."""
     providers = {
         "deepseek": (DEEPSEEK_API_KEY, DEEPSEEK_MODEL_ID, DEEPSEEK_BASE_URL),
