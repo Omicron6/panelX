@@ -44,3 +44,53 @@
     font-family: 'Bebas Neue', sans-serif;
   }
 }
+
+/* Logged-in app (admin, candidate, interview): brighter, easier-to-read text on the dark theme. */
+.app-dark {
+  color: #f3f4f6;
+}
+.app-dark .text-gray-500 {
+  color: #b4bccb;
+}
+.app-dark .text-gray-400 {
+  color: #cdd3de;
+}
+.app-dark .text-gray-300 {
+  color: #e2e6ee;
+}
+.app-dark .text-gray-200 {
+  color: #f1f3f7;
+}
+.app-dark .text-slate-300 {
+  color: #e2e8f0;
+}
+.app-dark .text-purple-300 {
+  color: #d8c8ff;
+}
+.app-dark .text-indigo-300 {
+  color: #c7cdff;
+}
+.app-dark .text-orange-300 {
+  color: #ffd2a8;
+}
+.app-dark .text-emerald-300 {
+  color: #a7f3d0;
+}
+.app-dark input::placeholder,
+.app-dark textarea::placeholder {
+  color: #9aa3b5;
+}
+.app-dark select option {
+  background: #141425;
+  color: #f3f4f6;
+}
+.app-dark h1 {
+  text-shadow: 0 2px 18px rgba(139, 92, 246, 0.35);
+  letter-spacing: 0.03em;
+}
+.app-dark h2 {
+  letter-spacing: 0.03em;
+}
+.app-dark p {
+  line-height: 1.65;
+}

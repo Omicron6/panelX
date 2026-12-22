@@ -14,7 +14,7 @@ const CandidateLayout = () => {
   ];
 
   return (
-    <div className="flex h-screen bg-gradient-to-br from-gray-900 via-blue-900/20 to-gray-900" data-testid="candidate-layout">
+    <div className="app-dark flex h-screen bg-gradient-to-br from-[#0b0b14] via-[#0f1a33] to-[#0b0b14]" data-testid="candidate-layout">
       {/* Sidebar */}
       <motion.aside
         initial={{ x: -300 }}

@@ -21,7 +21,7 @@ const AdminLayout = () => {
   ];
 
   return (
-    <div className="flex h-screen bg-gradient-to-br from-gray-900 via-purple-900/20 to-gray-900" data-testid="admin-layout">
+    <div className="app-dark flex h-screen bg-gradient-to-br from-[#0b0b14] via-[#1a1033] to-[#0b0b14]" data-testid="admin-layout">
       {/* Sidebar */}
       <motion.aside
         initial={{ x: -300 }}

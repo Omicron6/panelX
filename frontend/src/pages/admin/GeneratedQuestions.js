@@ -3,6 +3,12 @@ import { motion } from 'framer-motion';
 import { useSearchParams, Link } from 'react-router-dom';
 import { ListChecks, RefreshCcw, ArrowRightCircle } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { displayName } from '@/lib/candidateName';
+
+const formatDate = (value) => {
+  const d = new Date(value && !/Z|[+-]\d\d:\d\d$/.test(value) ? `${value}Z` : value);
+  return Number.isNaN(d.getTime()) ? value : d.toLocaleString();
+};
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
@@ -17,7 +23,7 @@ const GeneratedQuestions = () => {
 
   const loadSessions = useCallback(async () => {
     try {
-      const response = await apiFetch(`${apiRoot}/interview/sessions?limit=30`);
+      const response = await apiFetch(`${apiRoot}/interview/sessions?limit=100`);
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data.detail || 'Unable to load sessions.');
@@ -99,7 +105,7 @@ const GeneratedQuestions = () => {
           >
             {sessions.map((session) => (
               <option key={session.id} value={session.id}>
-                {session.candidate_name || 'Unnamed'} - {session.context?.role || 'Unknown Role'} - {session.id}
+                {displayName(session)} · {session.context?.role || 'Unknown role'} · {(session.settings?.difficulty || '').toUpperCase() || '—'} · {session.created_at ? formatDate(session.created_at) : session.id.slice(0, 8)}
               </option>
             ))}
           </select>
@@ -140,7 +146,7 @@ const GeneratedQuestions = () => {
         {!isLoading && questions.length ? (
           <div className="space-y-4">
             {questions.map((question, index) => (
-              <div key={question.id || `${index}-${question.question}`} className="p-4 rounded-xl border border-gray-700 bg-gray-900/50">
+              <div key={question.id || `${index}-${question.question}`} className="p-5 rounded-xl border border-gray-700 bg-gray-900/60 hover:border-purple-500/60 transition-colors">
                 <div className="flex flex-wrap items-center gap-2 mb-3">
                   <span className="text-xs uppercase tracking-wide px-2 py-1 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
                     {question.type || 'technical'}
@@ -151,12 +157,17 @@ const GeneratedQuestions = () => {
                   <span className="text-xs uppercase tracking-wide px-2 py-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                     {question.company_type || sessionDetails?.context?.company_type || 'startup'}
                   </span>
-                  <span className="text-xs uppercase tracking-wide px-2 py-1 rounded bg-slate-500/20 text-slate-300 border border-slate-500/40">
-                    {question.generation_source || 'strands_tools'}
-                  </span>
+                  {question.asked === true ? (
+                    <span className="text-xs uppercase tracking-wide px-2 py-1 rounded bg-sky-500/20 text-sky-200 border border-sky-500/40">Asked</span>
+                  ) : question.asked === false ? (
+                    <span className="text-xs uppercase tracking-wide px-2 py-1 rounded bg-gray-500/20 text-gray-200 border border-gray-500/40">Not asked yet</span>
+                  ) : null}
                 </div>
-                <p className="text-white leading-relaxed">{index + 1}. {question.question}</p>
-                {question.generated_at ? <p className="mt-2 text-xs text-gray-400">Generated: {question.generated_at}</p> : null}
+                <p className="text-white text-lg leading-relaxed whitespace-pre-wrap">
+                  <span className="font-bold text-purple-300 mr-2">{index + 1}.</span>
+                  {question.text || question.question}
+                </p>
+                {question.generated_at ? <p className="mt-3 text-xs text-gray-400">Generated {formatDate(question.generated_at)}</p> : null}
               </div>
             ))}
           </div>

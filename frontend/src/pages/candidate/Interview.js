@@ -173,7 +173,7 @@ const WaveformBars = ({ isActive }) => {
 // Pre-Interview Screen
 const PreInterviewScreen = ({ onStart, candidateName, onCandidateNameChange, consentGiven, onConsentChange, error }) => {
   return (
-    <div className="min-h-screen bg-gradient-to-br from-gray-950 via-purple-950/30 to-gray-950 flex items-center justify-center p-6">
+    <div className="app-dark min-h-screen bg-gradient-to-br from-[#0b0b14] via-[#1a1033] to-[#0b0b14] flex items-center justify-center p-6">
       <motion.div
         initial={{ opacity: 0, scale: 0.9 }}
         animate={{ opacity: 1, scale: 1 }}
@@ -1318,7 +1318,7 @@ const Interview = () => {
   const voiceStatus = getVoiceStatus();
 
   return (
-    <div ref={containerRef} className="min-h-screen bg-gradient-to-br from-gray-900 via-gray-900 to-purple-900/30 flex flex-col overflow-hidden">
+    <div ref={containerRef} className="app-dark min-h-screen bg-gradient-to-br from-[#0b0b14] via-[#111022] to-[#24143f] flex flex-col overflow-hidden">
       {/* PROCTORING WARNING POPUP */}
       <AnimatePresence>
         {proctorWarning && (
