@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import { Users, ExternalLink, Copy, Clock, ListChecks } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { roleLabel } from '@/lib/candidateName';
 
 const apiBase = (process.env.REACT_APP_API_URL || 'http://localhost:8001').replace(/\/$/, '');
 const apiRoot = `${apiBase}/api`;
@@ -95,8 +96,14 @@ const Sessions = () => {
                   <Users className="w-8 h-8 text-white" />
                 </div>
                 <div>
-                  <h3 className="text-xl font-bold text-white mb-1">{session.candidate_name || 'Interview Session'}</h3>
-                  <p className="text-gray-400 text-sm mb-2">{session.role}</p>
+                  <h3 className="text-xl font-bold text-white mb-1">{roleLabel(session)}</h3>
+                  <p className="text-gray-400 text-sm mb-2 capitalize">
+                    {[
+                      session.settings?.difficulty,
+                      session.settings?.question_count ? `${session.settings.question_count} questions` : null,
+                      (session.status || 'in_progress').replace('_', ' '),
+                    ].filter(Boolean).join(' · ')}
+                  </p>
                   <div className="flex flex-wrap items-center gap-4 text-sm">
                     <div className="flex items-center space-x-1 text-gray-400">
                       <Clock className="w-4 h-4" />

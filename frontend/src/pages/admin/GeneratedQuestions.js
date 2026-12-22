@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { useSearchParams, Link } from 'react-router-dom';
 import { ListChecks, RefreshCcw, ArrowRightCircle } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { displayName } from '@/lib/candidateName';
+import { roleLabel } from '@/lib/candidateName';
 
 const formatDate = (value) => {
   const d = new Date(value && !/Z|[+-]\d\d:\d\d$/.test(value) ? `${value}Z` : value);
@@ -105,7 +105,7 @@ const GeneratedQuestions = () => {
           >
             {sessions.map((session) => (
               <option key={session.id} value={session.id}>
-                {displayName(session)} · {session.context?.role || 'Unknown role'} · {(session.settings?.difficulty || '').toUpperCase() || '—'} · {session.created_at ? formatDate(session.created_at) : session.id.slice(0, 8)}
+                {roleLabel(session)} · {(session.settings?.difficulty || '').toUpperCase() || '—'} · {session.created_at ? formatDate(session.created_at) : session.id.slice(0, 8)}
               </option>
             ))}
           </select>
