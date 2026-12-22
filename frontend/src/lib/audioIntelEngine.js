@@ -80,7 +80,6 @@ export function createAudioIntelEngine() {
       sampleCount = 0;
       audioChunks = [];
 
-      console.log('[AudioIntel] Audio engine initialized');
       return true;
     } catch (err) {
       console.error('[AudioIntel] Init error:', err);
@@ -159,7 +158,6 @@ export function createAudioIntelEngine() {
     };
 
     audioChunks.push(chunk);
-    console.log(`[AudioIntel] Chunk ${chunk.index} buffered (${audioChunks.length} queued)`);
 
     // Reset buffer
     audioBuffer = new Float32Array(AUDIO_CONFIG.sampleRate * (AUDIO_CONFIG.chunkDurationMs / 1000));
@@ -202,7 +200,6 @@ export function createAudioIntelEngine() {
       if (mediaStreamSource) {
         mediaStreamSource.disconnect();
       }
-      console.log('[AudioIntel] Audio engine stopped');
     } catch (err) {
       console.error('[AudioIntel] Stop error:', err);
     }

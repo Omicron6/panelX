@@ -3,7 +3,6 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Clock, Activity, ArrowRight, X } from 'lucide-react';
 import { createVisionIntelEngine } from '@/lib/visionIntelEngine';
-import { createStreamVisionSession } from '@/lib/streamVisionSession';
 import { createAudioIntelEngine } from '@/lib/audioIntelEngine';
 import { speak, speakWarning, evaluateProctorWarning, getWarningForFlag, createSpeechRecognizer, isSpeechRecognitionSupported, toSpeakableText } from '@/lib/proctorUtils';
 import { apiFetch, getApiRoot } from '@/lib/api';
@@ -172,7 +171,7 @@ const WaveformBars = ({ isActive }) => {
 };
 
 // Pre-Interview Screen
-const PreInterviewScreen = ({ onStart, candidateName, onCandidateNameChange }) => {
+const PreInterviewScreen = ({ onStart, candidateName, onCandidateNameChange, consentGiven, onConsentChange, error }) => {
   return (
     <div className="min-h-screen bg-gradient-to-br from-gray-950 via-purple-950/30 to-gray-950 flex items-center justify-center p-6">
       <motion.div
@@ -228,11 +227,41 @@ const PreInterviewScreen = ({ onStart, candidateName, onCandidateNameChange }) =
           />
         </div>
 
+        <div className="mb-6 text-left bg-white/5 border border-white/10 rounded-2xl p-5 space-y-3">
+          <p className="text-white text-sm font-semibold">Consent to proctoring</p>
+          <ul className="text-gray-300 text-sm space-y-1 list-disc pl-5">
+            <li>Your camera and microphone stay on for the whole interview.</li>
+            <li>Your face position, gaze and the number of people in frame are analysed in your browser. No video is recorded.</li>
+            <li>Your spoken answers are transcribed to text, and short audio level measurements are sent to the server.</li>
+            <li>Your answers, scores and proctoring warnings are stored and shared with the hiring team.</li>
+            <li>Leaving the tab, window or full screen, or pasting text, counts as a warning. Three warnings end the interview.</li>
+          </ul>
+          <label className="flex items-start space-x-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={consentGiven}
+              onChange={(event) => onConsentChange(event.target.checked)}
+              className="mt-1 h-4 w-4 accent-purple-500"
+            />
+            <span className="text-gray-200 text-sm">I understand and agree to these terms.</span>
+          </label>
+        </div>
+
+        {error && (
+          <p role="alert" className="mb-4 text-left text-sm text-red-300 bg-red-500/10 border border-red-500/40 rounded-xl px-4 py-3">
+            {error}
+          </p>
+        )}
+
         <motion.button
-          whileHover={{ scale: 1.02 }}
-          whileTap={{ scale: 0.98 }}
+          whileHover={{ scale: consentGiven ? 1.02 : 1 }}
+          whileTap={{ scale: consentGiven ? 0.98 : 1 }}
           onClick={onStart}
-          className="w-full py-6 bg-gradient-to-r from-purple-600 to-blue-500 text-white rounded-2xl font-bold text-xl shadow-2xl hover:shadow-purple-500/50 transition-all flex items-center justify-center space-x-3"
+          disabled={!consentGiven}
+          aria-disabled={!consentGiven}
+          className={`w-full py-6 bg-gradient-to-r from-purple-600 to-blue-500 text-white rounded-2xl font-bold text-xl shadow-2xl transition-all flex items-center justify-center space-x-3 ${
+            consentGiven ? 'hover:shadow-purple-500/50' : 'opacity-50 cursor-not-allowed'
+          }`}
         >
           <span>START INTERVIEW</span>
           <ArrowRight className="w-6 h-6" />
@@ -280,7 +309,6 @@ const Interview = () => {
   const seqRef = useRef(0);
   const tickRef = useRef(0);
   const visionEngineRef = useRef(null);
-  const streamVisionSessionRef = useRef(null);
   const audioEngineRef = useRef(null);
 
   // Agent integration states
@@ -333,6 +361,17 @@ const Interview = () => {
   const registerViolationRef = useRef(null);
   const finishInterviewRef = useRef(null);
 
+  // Proctoring of the browser window: active once the camera checks pass.
+  const monitoringRef = useRef(false);
+  const fullscreenSupportedRef = useRef(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  // In-app dialogs (instead of browser alert/confirm)
+  const [notice, setNotice] = useState('');
+  const [confirmEndOpen, setConfirmEndOpen] = useState(false);
+  const [startError, setStartError] = useState('');
+  const [consentGiven, setConsentGiven] = useState(false);
+
   answerTextRef.current = answerText;
 
   const setProctoring = (status, message = '') => {
@@ -368,14 +407,6 @@ const Interview = () => {
     if (audioEngineRef.current) {
       audioEngineRef.current.dispose();
       audioEngineRef.current = null;
-    }
-    if (streamVisionSessionRef.current) {
-      try {
-        Promise.resolve(streamVisionSessionRef.current.disconnect()).catch(() => {});
-      } catch (e) {
-        // ignore
-      }
-      streamVisionSessionRef.current = null;
     }
     if (wsRef.current) {
       wsRef.current.close();
@@ -413,45 +444,23 @@ const Interview = () => {
   const initializeInterviewSession = async () => {
     const apiRoot = getApiRoot();
 
-    // 1) A real admin-created session: use it as it is, including its settings.
-    if (id && id !== 'interview' && id !== 'local-session') {
-      const existing = await apiFetch(`${apiRoot}/interview/session/${id}`);
-      if (existing.ok) {
-        const sessionDoc = await existing.json();
-        if ((sessionDoc.status || 'in_progress') !== 'in_progress') {
-          throw new Error('This interview has already ended.');
-        }
-        setSessionId(sessionDoc.id);
-        sessionIdRef.current = sessionDoc.id;
-        applySessionSettings(sessionDoc.settings);
-        console.log('[Agent] Using existing admin session:', sessionDoc.id);
-        return sessionDoc.id;
-      }
-      if (existing.status !== 404) throw new Error(await readError(existing));
-      // 404: unknown id, fall through to the demo session below.
+    // Only real admin-created sessions can be joined. Unknown links show an error
+    // instead of silently creating a session the hiring team never sees.
+    if (!id) throw new Error('This interview link is not valid.');
+    const existing = await apiFetch(`${apiRoot}/interview/session/${encodeURIComponent(id)}`);
+    if (existing.status === 404) {
+      throw new Error('This interview link is not valid or the session was removed. Please check the link with the hiring team.');
     }
+    if (!existing.ok) throw new Error(await readError(existing));
 
-    // 2) Otherwise create a new session (demo / direct access fallback).
-    const response = await apiFetch(`${apiRoot}/interview/start`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        candidate_name: candidateName.trim() || 'Candidate',
-        job_description: 'Software Developer Role with focus on frontend and API development',
-        required_skills: ['React', 'JavaScript', 'REST API', 'Problem Solving'],
-        candidate_resume: 'Experienced software developer',
-        interview_type: 'technical',
-        company_type: 'startup'
-      })
-    });
-    if (!response.ok) throw new Error(await readError(response));
-
-    const data = await response.json();
-    setSessionId(data.session_id);
-    sessionIdRef.current = data.session_id;
-    applySessionSettings(data.settings);
-    console.log('[Agent] New interview session created:', data.session_id);
-    return data.session_id;
+    const sessionDoc = await existing.json();
+    if ((sessionDoc.status || 'in_progress') !== 'in_progress') {
+      throw new Error('This interview has already ended.');
+    }
+    setSessionId(sessionDoc.id);
+    sessionIdRef.current = sessionDoc.id;
+    applySessionSettings(sessionDoc.settings);
+    return sessionDoc.id;
   };
 
   // Loads the next question. Never substitutes a hardcoded question: on failure the candidate is told and can retry.
@@ -484,7 +493,6 @@ const Interview = () => {
             currentQuestionDataRef.current = data.question;
             setCurrentQuestionData(data.question);
             setAnswerText('');
-            console.log('[Agent] Question fetched:', data.question.id);
             return data.question;
           }
           lastError = new Error(await readError(response));
@@ -510,14 +518,13 @@ const Interview = () => {
 
   // Silence-based auto-submit: after the candidate stops speaking for a few
   // seconds (and has said something), submit the answer automatically.
-  const SILENCE_MS = 4500;
+  const SILENCE_MS = 6000;
   const scheduleSilenceAutoSubmit = (currentAnswer) => {
     if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
     silenceTimerRef.current = setTimeout(() => {
       const finalAnswer = (currentAnswer || '').trim();
       // Only auto-submit if there's a meaningful answer and not already submitted
       if (finalAnswer.length >= 2 && !submittedRef.current && submitRef.current) {
-        console.log('[Interview] Silence detected, auto-submitting answer');
         stopListening();
         submitRef.current(finalAnswer);
       }
@@ -543,7 +550,7 @@ const Interview = () => {
         },
         onError: (err) => {
           if (err === 'not-allowed' || err === 'service-not-allowed' || err === 'audio-capture') {
-            alert('Microphone access is blocked. Please allow microphone permission in your browser and try again.');
+            setNotice('Microphone access is blocked. Allow microphone permission in your browser and try again, or type your answer.');
             setIsListening(false);
           }
         },
@@ -555,7 +562,7 @@ const Interview = () => {
 
       if (!recognizer) {
         setSpeechSupported(false);
-        alert('Voice input is not supported in this browser. Please use Chrome or Edge, or type your answer.');
+        setNotice('Voice input is not supported in this browser. Use Chrome or Edge, or type your answer.');
         return;
       }
       recognizerRef.current = recognizer;
@@ -683,7 +690,6 @@ const Interview = () => {
 
       if (!response.ok) return;
       const data = await response.json();
-      console.log('[Agent] Behavior analysis:', data.analysis);
       return data.analysis;
     } catch (error) {
       console.error('[Agent] Failed to send behavior analysis:', error);
@@ -712,16 +718,49 @@ const Interview = () => {
   useEffect(() => {
     if (showGuidelines) return undefined;
 
+    const flag = (name) => {
+      // Only count once proctoring is running (permission prompts at the start also blur the window).
+      if (!monitoringRef.current || finishedRef.current || !registerViolationRef.current) return;
+      const warning = getWarningForFlag(name);
+      if (warning) registerViolationRef.current(warning);
+    };
+
     const handleVisibility = () => {
-      if (document.visibilityState === 'hidden' && registerViolationRef.current) {
-        const warning = getWarningForFlag('tab_switch');
-        if (warning) registerViolationRef.current(warning);
+      if (document.visibilityState === 'hidden') flag('tab_switch');
+    };
+    const handleBlur = () => {
+      // A hidden tab is already reported as a tab switch.
+      if (document.visibilityState === 'visible') flag('window_blur');
+    };
+    const handleFullscreenChange = () => {
+      const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      setIsFullscreen(active);
+      if (active) {
+        fullscreenSupportedRef.current = true;
+      } else if (fullscreenSupportedRef.current) {
+        flag('fullscreen_exit');
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('blur', handleBlur);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+    };
   }, [showGuidelines]);
+
+  // Pasting into the answer box is blocked and counted as a violation.
+  const handleAnswerPaste = (event) => {
+    event.preventDefault();
+    if (!monitoringRef.current || !registerViolationRef.current) return;
+    const warning = getWarningForFlag('paste_attempt');
+    if (warning) registerViolationRef.current(warning);
+  };
 
   // Read each new question aloud once, then auto-start listening.
   useEffect(() => {
@@ -735,7 +774,6 @@ const Interview = () => {
     answerBaseRef.current = '';
     submittedRef.current = false; // allow a fresh submit for the new question
 
-    console.log('[Interview] Reading question aloud:', qText);
     setInterviewState('speaking');
 
     // Make sure the mic isn't running while the AI talks
@@ -747,7 +785,6 @@ const Interview = () => {
     speak('Here is your next question. ' + toSpeakableText(qText), {
       onEnd: () => {
         if (finishedRef.current) return;
-        console.log('[Interview] Finished reading question, starting to listen');
         // After the AI finishes reading, automatically start listening
         if (speechSupported) {
           startListening();
@@ -952,23 +989,12 @@ const Interview = () => {
         const audioInitSuccess = await audioEngine.init(streamRef.current);
         if (audioInitSuccess) {
           audioEngineRef.current = audioEngine;
-          console.log('[Interview] Audio engine initialized');
         }
       }
     } catch (error) {
       console.warn('Audio engine initialization failed. Continuing without audio.', error);
     }
 
-    try {
-      if (!streamVisionSessionRef.current) {
-        streamVisionSessionRef.current = await createStreamVisionSession({
-          callId: id || 'local-session',
-          userId: `candidate-${id || 'local'}`
-        });
-      }
-    } catch (error) {
-      console.warn('Stream Vision session unavailable. Continuing with WS transport.', error);
-    }
   };
 
   const retryProctoring = async () => {
@@ -1009,10 +1035,6 @@ const Interview = () => {
     try {
       const wsUrl = getWebSocketUrl();
       const socket = new WebSocket(wsUrl);
-
-      socket.onopen = () => {
-        console.log('[Interview] WS connected:', wsUrl);
-      };
 
       socket.onclose = () => {
         console.warn('[Interview] WS disconnected');
@@ -1129,9 +1151,14 @@ const Interview = () => {
   const handleStartInterview = async () => {
     try {
       if (!candidateName.trim()) {
-        alert('Please enter your name before starting the interview.');
+        setStartError('Please enter your name before starting the interview.');
         return;
       }
+      if (!consentGiven) {
+        setStartError('Please agree to the camera, microphone and proctoring terms to continue.');
+        return;
+      }
+      setStartError('');
       localStorage.setItem('candidate_name', candidateName.trim());
       finishedRef.current = false;
       interviewEndingRef.current = false;
@@ -1146,6 +1173,7 @@ const Interview = () => {
       // Do not begin until the camera and face analysis are running (proctoring fails closed).
       await waitForProctoring();
       if (unmountedRef.current || finishedRef.current) return;
+      monitoringRef.current = true;
 
       // Spoken interviewer intro, then load the first question
       const intro = `Hello ${candidateName.trim()}, welcome to your interview. I'm your AI interviewer today. ` +
@@ -1163,7 +1191,10 @@ const Interview = () => {
       });
     } catch (error) {
       console.error('Failed to start interview:', error);
-      alert(`Could not start the interview: ${friendlyError(error)}`);
+      stopAllMedia();
+      setStream(null);
+      await exitFullscreen();
+      setStartError(`Could not start the interview: ${friendlyError(error)}`);
       setShowGuidelines(true);
     }
   };
@@ -1195,6 +1226,7 @@ const Interview = () => {
     if (finishedRef.current) return;
     finishedRef.current = true;
     interviewEndingRef.current = true;
+    monitoringRef.current = false;
 
     // Release camera, microphone, speech and listeners first.
     stopAllMedia();
@@ -1242,10 +1274,13 @@ const Interview = () => {
     }
   };
 
-  const handleEndInterview = async () => {
-    if (window.confirm('Are you sure you want to end the interview?')) {
-      await finishInterview(false, false);
-    }
+  const handleEndInterview = () => {
+    setConfirmEndOpen(true);
+  };
+
+  const confirmEndInterview = async () => {
+    setConfirmEndOpen(false);
+    await finishInterview(false, false);
   };
 
   // Keep the "latest function" refs current so one-time listeners and timers always call the newest code.
@@ -1260,6 +1295,9 @@ const Interview = () => {
         onStart={handleStartInterview}
         candidateName={candidateName}
         onCandidateNameChange={setCandidateName}
+        consentGiven={consentGiven}
+        onConsentChange={setConsentGiven}
+        error={startError}
       />
     );
   }
@@ -1288,6 +1326,8 @@ const Interview = () => {
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -20 }}
+            role="alert"
+            aria-live="assertive"
             className="fixed top-20 left-1/2 -translate-x-1/2 z-[100] max-w-md w-[90%]"
           >
             <div className={`flex items-start space-x-3 px-5 py-4 rounded-2xl backdrop-blur-xl border shadow-2xl ${
@@ -1318,7 +1358,7 @@ const Interview = () => {
         <div className="flex items-center space-x-3">
           <div className="flex items-center space-x-2 px-3 py-1.5 bg-black/30 backdrop-blur-xl rounded-full border border-gray-700">
             <div className="w-2 h-2 bg-red-500 rounded-full animate-pulse" />
-            <span className="text-white text-sm font-medium">Recording</span>
+            <span className="text-white text-sm font-medium">Proctored</span>
           </div>
           <div className="px-3 py-1.5 bg-black/30 backdrop-blur-xl rounded-full border border-gray-700 text-white text-sm font-medium">
             Question {currentQuestion}/{totalQuestionsFromAgent}
@@ -1514,6 +1554,8 @@ const Interview = () => {
                   if (!isListening) setAnswerText(e.target.value);
                 }}
                 readOnly={isListening}
+                onPaste={handleAnswerPaste}
+                onDrop={(event) => event.preventDefault()}
                 placeholder={speechSupported ? 'Tap "Speak Answer" and start talking — your words appear here...' : 'Type your answer here...'}
                 className="w-full h-24 bg-gray-900/50 border border-gray-600/50 rounded-lg p-3 text-white placeholder-gray-400 focus:border-purple-500 focus:ring-2 focus:ring-purple-500/20 outline-none transition-all resize-none"
               />
@@ -1573,7 +1615,7 @@ const Interview = () => {
                   if (isListening) stopListening();
                   const finalAnswer = (answerText + (interimText ? ' ' + interimText : '')).trim();
                   if (!finalAnswer) {
-                    alert('Please speak or type your answer before submitting.');
+                    setNotice('Please speak or type your answer before submitting.');
                     return;
                   }
                   submitAnswerToAgent(finalAnswer);
@@ -1586,6 +1628,58 @@ const Interview = () => {
           </div>
         </motion.div>
       </div>
+
+      {monitoringRef.current && fullscreenSupportedRef.current && !isFullscreen && proctoringStatus === 'active' && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[90]">
+          <button
+            type="button"
+            onClick={enterFullscreen}
+            className="px-6 py-3 bg-purple-600 hover:bg-purple-500 text-white rounded-xl font-bold shadow-2xl"
+          >
+            Return to full screen
+          </button>
+        </div>
+      )}
+
+      {notice && (
+        <div role="alertdialog" aria-live="assertive" className="fixed inset-0 z-[110] bg-black/60 flex items-center justify-center p-6">
+          <div className="max-w-sm w-full bg-gray-900 border border-gray-700 rounded-2xl p-6 text-center space-y-4">
+            <p className="text-white">{notice}</p>
+            <button
+              type="button"
+              onClick={() => setNotice('')}
+              className="px-6 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold"
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
+
+      {confirmEndOpen && (
+        <div role="alertdialog" aria-live="assertive" className="fixed inset-0 z-[110] bg-black/60 flex items-center justify-center p-6">
+          <div className="max-w-sm w-full bg-gray-900 border border-gray-700 rounded-2xl p-6 text-center space-y-4">
+            <p className="text-white font-medium">End the interview now?</p>
+            <p className="text-gray-400 text-sm">Your answers so far are saved. You cannot rejoin this interview.</p>
+            <div className="flex justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setConfirmEndOpen(false)}
+                className="px-5 py-2 bg-gray-800 border border-gray-700 text-white rounded-lg"
+              >
+                Keep going
+              </button>
+              <button
+                type="button"
+                onClick={confirmEndInterview}
+                className="px-5 py-2 bg-red-600 hover:bg-red-500 text-white rounded-lg font-bold"
+              >
+                End interview
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {(proctoringStatus === 'starting' || proctoringStatus === 'unavailable') && (
         <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-6">

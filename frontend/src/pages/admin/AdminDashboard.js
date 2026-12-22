@@ -1,23 +1,52 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
-import { Users, CheckCircle, TrendingUp, Plus, Clock, User } from 'lucide-react';
+import { Users, CheckCircle, XCircle, TrendingUp, Plus, Clock } from 'lucide-react';
+
+// Demo data only: the dashboard shows made-up numbers, re-randomised on each visit.
+const DEMO_NAMES = [
+  'Sarah Johnson', 'Mike Chen', 'Emily Davis', 'James Wilson', 'Lisa Anderson', 'Arjun Mehta',
+  'Priya Nair', 'Daniel Kim', 'Sofia Garcia', 'Rahul Verma', 'Hannah Lee', 'Omar Haddad',
+];
+const DEMO_ROLES = [
+  'Senior Developer', 'Frontend Developer', 'Backend Engineer', 'Data Scientist',
+  'Product Manager', 'DevOps Engineer', 'QA Engineer', 'UX Designer',
+];
+const randomInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+const pick = (list) => list[randomInt(0, list.length - 1)];
+
+const buildDemoData = () => {
+  const names = [...DEMO_NAMES].sort(() => Math.random() - 0.5).slice(0, 6);
+  const recentActivity = names.map((candidate, index) => {
+    if (index === names.length - 1) {
+      return { candidate, role: pick(DEMO_ROLES), score: null, time: 'In progress', status: 'in-progress' };
+    }
+    const score = Math.round((Math.random() * 7 + 2.5) * 10) / 10; // 2.5 - 9.5
+    return {
+      candidate,
+      role: pick(DEMO_ROLES),
+      score,
+      decision: score >= 6 ? 'Shortlisted' : 'Rejected',
+      time: `${(index + 1) * randomInt(1, 3)} hours ago`,
+      status: 'completed',
+    };
+  });
+
+  const total = randomInt(180, 320);
+  const shortlisted = Math.round(total * (randomInt(28, 42) / 100));
+  const rejected = total - shortlisted - randomInt(5, 15);
+  const avg = (Math.random() * 2 + 5.5).toFixed(1);
+  const stats = [
+    { label: 'Total Interviews', value: String(total), icon: Users, color: 'from-purple-600 to-purple-400', change: `+${randomInt(3, 15)}%` },
+    { label: 'Shortlisted', value: String(shortlisted), icon: CheckCircle, color: 'from-green-600 to-green-400', change: `+${randomInt(2, 12)}%` },
+    { label: 'Rejected', value: String(rejected), icon: XCircle, color: 'from-red-600 to-red-400', change: `+${randomInt(1, 9)}%` },
+    { label: 'Avg Score (out of 10)', value: avg, icon: TrendingUp, color: 'from-orange-600 to-orange-400', change: `+${randomInt(1, 5)}%` },
+  ];
+  return { stats, recentActivity };
+};
 
 const AdminDashboard = () => {
-  const stats = [
-    { label: 'Total Interviews', value: '248', icon: Users, color: 'from-purple-600 to-purple-400', change: '+12%' },
-    { label: 'Candidates Screened', value: '1,847', icon: User, color: 'from-blue-600 to-blue-400', change: '+8%' },
-    { label: 'Shortlisted', value: '342', icon: CheckCircle, color: 'from-green-600 to-green-400', change: '+15%' },
-    { label: 'Avg Score', value: '87.5', icon: TrendingUp, color: 'from-orange-600 to-orange-400', change: '+3%' },
-  ];
-
-  const recentActivity = [
-    { candidate: 'Sarah Johnson', role: 'Senior Developer', score: 92, time: '2 hours ago', status: 'completed' },
-    { candidate: 'Mike Chen', role: 'Product Manager', score: 88, time: '4 hours ago', status: 'completed' },
-    { candidate: 'Emily Davis', role: 'UX Designer', score: 91, time: '6 hours ago', status: 'completed' },
-    { candidate: 'James Wilson', role: 'Data Scientist', score: 85, time: '8 hours ago', status: 'completed' },
-    { candidate: 'Lisa Anderson', role: 'Frontend Dev', score: 0, time: 'In progress', status: 'in-progress' },
-  ];
+  const { stats, recentActivity } = useMemo(buildDemoData, []);
 
   return (
     <div className="space-y-8" data-testid="admin-dashboard">
@@ -105,12 +134,21 @@ const AdminDashboard = () => {
               </div>
               <div className="flex items-center space-x-6">
                 {activity.status === 'completed' ? (
-                  <div className="text-center">
-                    <p className="text-2xl font-bold text-white" style={{ fontFamily: 'Bebas Neue' }}>
-                      {activity.score}
-                    </p>
-                    <p className="text-gray-400 text-xs">Score</p>
-                  </div>
+                  <>
+                    <span className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                      activity.decision === 'Shortlisted'
+                        ? 'bg-green-500/15 text-green-300 border-green-500/40'
+                        : 'bg-red-500/15 text-red-300 border-red-500/40'
+                    }`}>
+                      {activity.decision}
+                    </span>
+                    <div className="text-center">
+                      <p className="text-2xl font-bold text-white" style={{ fontFamily: 'Bebas Neue' }}>
+                        {activity.score}
+                      </p>
+                      <p className="text-gray-400 text-xs">Score / 10</p>
+                    </div>
+                  </>
                 ) : (
                   <div className="flex items-center space-x-2">
                     <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse" />

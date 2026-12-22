@@ -139,6 +139,7 @@ def generate_question(
     question_type: str = "technical",
     previous_evaluations: Optional[List[Dict]] = None,
     asked_questions: Optional[List[str]] = None,
+    focus_index: Optional[int] = None,
 ) -> Dict:
     """
     Generates contextual interview question using AI.
@@ -254,7 +255,8 @@ Return ONLY the question text, nothing else."""
     question_text: Optional[str] = None
 
     for attempt in range(MAX_ATTEMPTS):
-        focus_skill = skills[(len(asked) + attempt) % len(skills)] if skills else None
+        base_index = focus_index if focus_index is not None else len(asked)
+        focus_skill = skills[(base_index + attempt) % len(skills)] if skills else None
         raw = call_llm(
             build_prompt(focus_skill),
             max_tokens=768 if is_coding else 512,

@@ -1,6 +1,7 @@
 from fastapi import FastAPI, APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Body
 from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
 from pydantic import BaseModel, Field, field_validator
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
@@ -25,12 +26,18 @@ logger = logging.getLogger(__name__)
 # Import modular Strands agent
 from strands_agent import get_agent, get_agent_info
 from strands_agent.tools.context_builder import LLMUnavailableError, normalize_skills
-from strands_agent.tools.speech_analyzer import get_speech_analyzer
+from strands_agent.tools.question_generator import is_duplicate as is_duplicate_question
+from strands_agent.tools.speech_analyzer import get_speech_analyzer, analyze_transcript
 
-logger.info("✅ Using Modular Strands Interview Agent")
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logger.info("Using Modular Strands Interview Agent")
 intel_file_lock = asyncio.Lock()
+
+# Shown to clients instead of internal exception text (details go to the server log).
+INTERNAL_ERROR_MESSAGE = "Something went wrong on our side. Please try again."
+
+# How many preview questions are generated at the same time.
+# Kept low because the LLM provider rate-limits bursts (HTTP 429).
+PREVIEW_CONCURRENCY = max(1, int(os.environ.get("PREVIEW_CONCURRENCY", "2")))
 
 
 async def append_intel_packet(packet: Dict[str, Any], source: str) -> None:
@@ -396,6 +403,10 @@ async def _evaluate_for_session(session_id: str, question_id: str, answer_text: 
         except LLMUnavailableError as exc:
             raise _ai_unavailable(exc)
 
+        # The submitted answer is the browser's speech transcript: record speech flags
+        # (outside-help phrases, filler words) for the interviewer. They do not affect the score.
+        evaluation["speech_analysis"] = analyze_transcript(answer_text)
+
         # Atomic: only stored if the interview is still open and this question has no score yet.
         result = await sessions_collection.update_one(
             {"id": session_id, "status": "in_progress", "evaluations.question_id": {"$ne": question_id}},
@@ -465,7 +476,7 @@ async def start_interview(request: InterviewStartRequest):
         raise _ai_unavailable(exc)
     except Exception as e:
         logger.error(f"Error starting interview: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE)
 
 
 @api_router.post("/interview/preview")
@@ -493,19 +504,35 @@ async def preview_questions(request: InterviewPreviewRequest):
             job_role=request.job_role or "",
         )
 
+        # Generate all questions in parallel (each one focused on a different skill),
+        # then regenerate any that came out as duplicates of an earlier one.
+        semaphore = asyncio.Semaphore(PREVIEW_CONCURRENCY)
+
+        async def generate_one(index: int, asked_list: List[str]) -> Dict[str, Any]:
+            async with semaphore:
+                return await asyncio.to_thread(
+                    agent.generate_question,
+                    context=preview_context,
+                    difficulty=request.difficulty,
+                    question_type=normalized_type,
+                    session_id=preview_session_id,
+                    asked_questions=asked_list,
+                    focus_index=index,
+                )
+
+        drafts = await asyncio.gather(
+            *(generate_one(i, []) for i in range(request.question_count)),
+            return_exceptions=True,
+        )
+
         generated_questions: List[Dict[str, Any]] = []
         asked: List[str] = []
-        for _ in range(request.question_count):
-            generated = await asyncio.to_thread(
-                agent.generate_question,
-                context=preview_context,
-                difficulty=request.difficulty,
-                question_type=normalized_type,
-                session_id=preview_session_id,
-                asked_questions=asked,
-            )
-            generated_questions.append(generated)
-            asked.append(_question_text(generated))
+        for index, draft in enumerate(drafts):
+            # A rate-limited or failed parallel call is retried on its own; duplicates are regenerated.
+            if isinstance(draft, BaseException) or is_duplicate_question(_question_text(draft), asked):
+                draft = await generate_one(index, list(asked))
+            generated_questions.append(draft)
+            asked.append(_question_text(draft))
 
         return {
             "status": "ok",
@@ -526,7 +553,7 @@ async def preview_questions(request: InterviewPreviewRequest):
         raise _ai_unavailable(exc)
     except Exception as e:
         logger.error(f"Error generating preview questions: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE)
 
 
 @api_router.post("/interview/question")
@@ -542,7 +569,7 @@ async def generate_question(request: QuestionRequest):
         raise
     except Exception as e:
         logger.error(f"Error generating question: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE)
 
 
 @api_router.post("/interview/answer")
@@ -556,7 +583,7 @@ async def submit_answer(answer: AnswerSubmission):
         raise
     except Exception as e:
         logger.error(f"Error evaluating answer: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE)
 
 
 @api_router.post("/interview/behavior")
@@ -579,11 +606,28 @@ async def analyze_behavior(metrics: BehaviorMetrics):
             source="rest_behavior"
         )
 
+        # Accumulate every sample, then score the running average (earlier samples are not overwritten).
+        updated = await sessions_collection.find_one_and_update(
+            {"id": metrics.session_id, "status": "in_progress"},
+            {"$inc": {
+                "behavior_samples.count": 1,
+                "behavior_samples.eye_contact_sum": float(metrics.eye_contact),
+                "behavior_samples.attention_sum": float(metrics.attention_score),
+            }},
+            projection={"behavior_samples": 1},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            raise HTTPException(status_code=409, detail="This interview has already ended.")
+        samples = updated.get("behavior_samples") or {}
+        count = max(1, int(samples.get("count") or 1))
+
         analysis = get_agent().analyze_behavior(
-            eye_contact=metrics.eye_contact,
-            attention_score=metrics.attention_score,
+            eye_contact=samples.get("eye_contact_sum", metrics.eye_contact) / count,
+            attention_score=samples.get("attention_sum", metrics.attention_score) / count,
             session_id=metrics.session_id
         )
+        analysis["sample_count"] = count
 
         await sessions_collection.update_one(
             {"id": metrics.session_id, "status": "in_progress"},
@@ -596,7 +640,7 @@ async def analyze_behavior(metrics: BehaviorMetrics):
         raise
     except Exception as e:
         logger.error(f"Error analyzing behavior: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE)
 
 
 @api_router.post("/interview/intel")
@@ -611,7 +655,7 @@ async def ingest_intel_packet(packet: Dict[str, Any] = Body(...)):
         }
     except Exception as e:
         logger.error(f"Error ingesting intel packet: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE)
 
 
 @api_router.post("/interview/decision")
@@ -634,7 +678,8 @@ async def make_final_decision(request: DecisionRequest):
         behavior_analysis = session_doc.get('behavior_analysis') or {}
         context = session_doc.get('context') or {}
         violation_count = max(0, min(int(request.violation_count or 0), 99))
-        extra_fields: Dict[str, Any] = {}
+        # Record warnings for every outcome, so HR sees them even when the interview was completed.
+        extra_fields: Dict[str, Any] = {"proctoring": {"terminated": False, "violation_count": violation_count}}
 
         if request.terminated:
             # Proctoring termination: disqualified regardless of how many questions were answered.
@@ -682,6 +727,13 @@ async def make_final_decision(request: DecisionRequest):
                 raise _ai_unavailable(exc)
             new_status = "completed"
 
+        # Speech flags from the answer transcripts, for the interviewer (not part of the score).
+        speech_flags: Dict[str, int] = {}
+        for e in evaluations:
+            for flag in ((e.get("speech_analysis") or {}).get("suspicious_flags") or []):
+                speech_flags[flag] = speech_flags.get(flag, 0) + 1
+        decision_result["speech_flags"] = speech_flags
+
         # Atomic write-once: only succeeds while the interview is still open.
         result = await sessions_collection.update_one(
             {"id": request.session_id, "status": "in_progress"},
@@ -701,7 +753,7 @@ async def make_final_decision(request: DecisionRequest):
         raise
     except Exception as e:
         logger.error(f"Error making decision: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE)
 
 
 @api_router.get("/interview/session/{session_id}")
@@ -771,7 +823,7 @@ async def get_interview_results(session_id: str):
         raise
     except Exception as e:
         logger.error(f"Error getting interview results: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_MESSAGE)
 
 
 @api_router.get("/interview/sessions")
@@ -831,10 +883,6 @@ class ConnectionManager:
             del self.active_connections[session_id]
             logger.info(f"WebSocket disconnected: {session_id}")
     
-    async def send_message(self, session_id: str, message: dict):
-        if session_id in self.active_connections:
-            await self.active_connections[session_id].send_json(message)
-
 
 manager = ConnectionManager()
 
@@ -891,13 +939,6 @@ async def websocket_interview(websocket: WebSocket, session_id: str):
                 except Exception as e:
                     logger.error(f"WS answer evaluation error: {e}")
                     await websocket.send_json({"type": "error", "data": {"message": "Failed to evaluate answer."}})
-            elif message_type == "voice_chunk":
-                # Handle voice streaming
-                await websocket.send_json({
-                    "type": "voice_received",
-                    "status": "processing"
-                })
-
             elif message_type == "vision_intel":
                 payload = data.get("data", {})
                 payload.setdefault("session_id", session_id)
@@ -912,7 +953,7 @@ async def websocket_interview(websocket: WebSocket, session_id: str):
                         for chunk in audio_chunks:
                             chunk_result = speech_analyzer.process_audio_chunk(chunk)
                             speech_analysis.append(chunk_result)
-                            logger.info(f"Audio chunk {chunk.get('index')} analyzed: anomaly_score={chunk_result.get('anomaly_score', 0):.2f}")
+                            logger.debug(f"Audio chunk {chunk.get('index')} analyzed: anomaly_score={chunk_result.get('anomaly_score', 0):.2f}")
                         
                         # Attach speech analysis to payload
                         payload["speech_analysis"] = speech_analysis

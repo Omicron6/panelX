@@ -1,9 +1,10 @@
-﻿"""
+"""
 Tool: Context Builder
 Analyzes job description and candidate resume to build interview context
 """
 
 import logging
+import random
 import re
 import time
 import requests
@@ -38,7 +39,9 @@ def call_llm(prompt: str, max_tokens: int = MAX_TOKENS, temperature: float = TEM
             if attempt == attempts or "not configured" in str(exc):
                 raise
             logger.warning("LLM attempt %d/%d failed, retrying: %s", attempt, attempts, exc)
-            time.sleep(1.5 * attempt)
+            # Back off longer when rate-limited, with jitter so parallel calls spread out.
+            delay = (3.0 if "429" in str(exc) else 1.5) * attempt
+            time.sleep(delay + random.uniform(0, 1.0))
 
 
 def _call_llm_once(prompt: str, max_tokens: int = MAX_TOKENS, temperature: float = TEMPERATURE) -> str:

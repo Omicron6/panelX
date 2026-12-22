@@ -70,6 +70,7 @@ class StrandsInterviewAgent:
         session_id: str = "default",
         previous_evaluations: Optional[List[Dict]] = None,
         asked_questions: Optional[List[str]] = None,
+        focus_index: Optional[int] = None,
     ) -> Dict:
         """Generate the next question from the given context (never repeats asked_questions)."""
         if not context:
@@ -81,6 +82,7 @@ class StrandsInterviewAgent:
             question_type=question_type,
             previous_evaluations=previous_evaluations or None,
             asked_questions=asked_questions,
+            focus_index=focus_index,
         )
 
     def evaluate_answer(

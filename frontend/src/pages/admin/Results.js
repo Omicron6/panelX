@@ -191,6 +191,16 @@ const Results = () => {
               <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-gray-300">
                 {reportDecision.summary || reportDecision.feedback || 'No written decision summary was saved.'}
               </p>
+              {reportDecision.speech_flags && (
+                <p className="mt-3 text-xs text-gray-400">
+                  <span className="uppercase tracking-wide">Speech flags (not scored): </span>
+                  {Object.keys(reportDecision.speech_flags).length
+                    ? Object.entries(reportDecision.speech_flags)
+                      .map(([flag, count]) => `${flag.replace(/_/g, ' ')} (${count})`)
+                      .join(', ')
+                    : 'none'}
+                </p>
+              )}
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
                 <div>
                   <p className="text-xs uppercase tracking-wide text-gray-400">Strengths</p>

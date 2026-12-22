@@ -45,15 +45,18 @@ def make_decision(
     answer_scores = [eval.get("score", 0) for eval in evaluations]
     avg_answer_score = sum(answer_scores) / len(answer_scores)
     
-    # Get behavior score (behavior_analysis may be None if no data was captured)
+    # Behavior score: None when no behavior data was captured. In that case the
+    # final score is the answer average alone (no invented 5.0 that shifts everyone).
     behavior_analysis = behavior_analysis or {}
-    behavior_score = behavior_analysis.get("behavior_score", 5.0)
-    
-    # Calculate final score (70% technical + 30% behavior)
-    final_score = round(
-        (avg_answer_score * TECHNICAL_WEIGHT) + (behavior_score * BEHAVIOR_WEIGHT),
-        2
-    )
+    behavior_score = behavior_analysis.get("behavior_score")
+    if behavior_score is None:
+        final_score = round(avg_answer_score, 2)
+    else:
+        behavior_score = float(behavior_score)
+        final_score = round(
+            (avg_answer_score * TECHNICAL_WEIGHT) + (behavior_score * BEHAVIOR_WEIGHT),
+            2
+        )
     
     # Make decision based on thresholds
     if final_score >= PASS_THRESHOLD:
@@ -79,20 +82,21 @@ def make_decision(
     weaknesses = list(set(all_weaknesses))[:5]
     
     # Add behavior insights to strengths/weaknesses
-    if behavior_score >= 7:
+    if behavior_score is not None and behavior_score >= 7:
         strengths.append("Strong interview presence and communication")
-    elif behavior_score < 5:
+    elif behavior_score is not None and behavior_score < 5:
         weaknesses.append("Needs improvement in non-verbal communication")
     
     # Generate AI summary
     role = context.get('role', 'position')
     
+    behavior_text = f"{behavior_score}/10" if behavior_score is not None else "not measured"
     summary_prompt = f"""You are an interviewer writing a final candidate assessment.
 
 ROLE: {role}
 QUESTIONS ASKED: {len(evaluations)}
 TECHNICAL SCORE: {avg_answer_score:.1f}/10
-BEHAVIOR SCORE: {behavior_score}/10
+BEHAVIOR SCORE: {behavior_text}
 FINAL SCORE: {final_score}/10
 DECISION: {decision}
 
@@ -116,7 +120,7 @@ Be balanced and constructive."""
         
         summary = f"Candidate completed interview for {role} with {performance} performance. " \
                  f"Technical competency scored {avg_answer_score:.1f}/10 and behavioral assessment " \
-                 f"scored {behavior_score}/10, resulting in a final score of {final_score}/10. " \
+                 f"was {behavior_text}, resulting in a final score of {final_score}/10. " \
                  f"Recommendation: {decision}."
     
     decision_result = {
@@ -131,8 +135,8 @@ Be balanced and constructive."""
         "total_questions": len(evaluations),
         "role": role,
         "weights": {
-            "technical": f"{int(TECHNICAL_WEIGHT * 100)}%",
-            "behavior": f"{int(BEHAVIOR_WEIGHT * 100)}%"
+            "technical": f"{int(TECHNICAL_WEIGHT * 100)}%" if behavior_score is not None else "100%",
+            "behavior": f"{int(BEHAVIOR_WEIGHT * 100)}%" if behavior_score is not None else "0%"
         },
         "decided_at": datetime.utcnow().isoformat()
     }

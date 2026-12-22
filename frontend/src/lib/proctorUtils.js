@@ -138,6 +138,27 @@ const FLAG_MESSAGES = {
     severity: 'high',
     isViolation: true,
   },
+  window_blur: {
+    title: 'You left the interview window',
+    message: 'Clicking into another window or app during the interview is not allowed.',
+    voice: 'Warning. Please stay in the interview window.',
+    severity: 'high',
+    isViolation: true,
+  },
+  fullscreen_exit: {
+    title: 'You left full screen',
+    message: 'The interview must stay in full screen. Press "Return to full screen" to continue.',
+    voice: 'Warning. Please return to full screen.',
+    severity: 'high',
+    isViolation: true,
+  },
+  paste_attempt: {
+    title: 'Pasting is not allowed',
+    message: 'Answers must be spoken or typed by you. Pasted text was blocked.',
+    voice: 'Warning. Pasting answers is not allowed.',
+    severity: 'medium',
+    isViolation: true,
+  },
   tab_switch: {
     title: 'You left the interview tab',
     message: 'Switching tabs or windows during the interview is not allowed.',
@@ -228,7 +249,6 @@ export function createSpeechRecognizer({ onResult, onError, onEnd, onStart, lang
 
   recognition.onstart = () => {
     isRunning = true;
-    console.log('[Speech] recognition started');
     if (onStart) onStart();
   };
 
@@ -258,7 +278,6 @@ export function createSpeechRecognizer({ onResult, onError, onEnd, onStart, lang
 
   recognition.onend = () => {
     isRunning = false;
-    console.log('[Speech] recognition ended (manuallyStopped=' + manuallyStopped + ')');
     // Auto-restart unless the user explicitly stopped it (recognition
     // stops on its own after silence or errors).
     if (!manuallyStopped) {
