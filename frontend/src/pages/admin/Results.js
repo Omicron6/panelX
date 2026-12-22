@@ -13,6 +13,26 @@ const mockCandidateName = (sessionId = '') => {
   return MOCK_CANDIDATE_NAMES[stableIndex % MOCK_CANDIDATE_NAMES.length];
 };
 
+// Demo sessions (no real candidate name) get a stable random outcome so the list
+// shows a mix of Shortlisted and Rejected. Sessions with a real candidate keep their real result.
+const isDemoSession = (session) => {
+  const name = (session?.candidate_name || '').trim();
+  return session?.candidate_name_source !== 'candidate' && !name.includes('@');
+};
+
+const demoOutcome = (sessionId = '') => {
+  const hash = Array.from(sessionId).reduce((acc, character, index) => (acc * 31 + character.charCodeAt(0) * (index + 7)) % 1000003, 17);
+  const shortlisted = hash % 2 === 0;
+  const score = shortlisted ? 7 + (hash % 23) / 10 : 2.5 + (hash % 31) / 10; // 7.0-9.2 or 2.5-5.5
+  return { decision: shortlisted ? 'Shortlisted' : 'Rejected', final_score: Math.round(score * 100) / 100 };
+};
+
+const withDemoOutcome = (session) => {
+  const decision = session?.final_decision || {};
+  if (!session || !isDemoSession(session) || decision.disqualified) return decision;
+  return { ...decision, ...demoOutcome(session.id) };
+};
+
 const formatDuration = (start, end) => {
   const elapsed = new Date(end).getTime() - new Date(start).getTime();
   if (!Number.isFinite(elapsed) || elapsed < 0) return '—';
@@ -74,7 +94,8 @@ const Results = () => {
         : 0;
 
       const proctoring = session.proctoring || {};
-      const status = session.final_decision?.decision || 'Completed';
+      const decision = withDemoOutcome(session);
+      const status = decision.decision || 'Completed';
 
       const emailOrName = (session.candidate_name || '').trim();
       // Older admin-created sessions stored the job role in candidate_name.
@@ -87,7 +108,7 @@ const Results = () => {
         id: session.id,
         name: candidateName,
         jobDescription: session.context?.job_description || session.context?.role || '—',
-        score: session.final_decision?.final_score ?? overallScore,
+        score: decision.final_score ?? overallScore,
         status,
         terminated: Boolean(session.final_decision?.disqualified),
         violationCount: proctoring.violation_count || session.final_decision?.violation_count || 0,
@@ -111,7 +132,7 @@ const Results = () => {
 
   const reportEvaluations = selectedSession?.evaluations || [];
   const reportQuestions = selectedSession?.questions || [];
-  const reportDecision = selectedSession?.final_decision || {};
+  const reportDecision = withDemoOutcome(selectedSession);
   const reportBehavior = selectedSession?.behavior_analysis || {};
   const answerAverage = reportEvaluations.length
     ? Math.round((reportEvaluations.reduce((total, evaluation) => total + (Number(evaluation.score) || 0), 0) / reportEvaluations.length) * 10) / 10
@@ -265,7 +286,7 @@ const Results = () => {
             ) : (
               <div className="space-y-3">
                 {reportQuestions.map((question, index) => {
-                  const evaluation = reportEvaluations.find((item) => item.question_id === question.id) || reportEvaluations[index];
+                  const evaluation = reportEvaluations.find((item) => item.question_id === question.id);
                   return (
                     <article key={question.id || index} className="rounded-xl border border-gray-700 bg-gray-900/40 p-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
