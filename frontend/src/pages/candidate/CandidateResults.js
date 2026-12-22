@@ -14,17 +14,38 @@ const CandidateResults = () => {
   useEffect(() => {
     const fetchSessionResults = async () => {
       try {
-        // Get session ID from location state
-        const sessionId = location.state?.sessionId || sessionStorage.getItem('current_session_id');
-        
+        const apiBase = process.env.REACT_APP_API_URL || 'http://localhost:8001';
+        const apiRoot = apiBase.replace(/\/$/, '') + '/api';
+
+        // Which interview to show: the one just finished, a ?session= link, or the last one saved in
+        // this browser. Otherwise the latest finished interview taken under this candidate's name.
+        let sessionId = location.state?.sessionId
+          || new URLSearchParams(location.search).get('session')
+          || sessionStorage.getItem('current_session_id')
+          || localStorage.getItem('last_session_id');
+
         if (!sessionId) {
-          setError('No interview session found. Please complete an interview first.');
+          const names = [
+            localStorage.getItem('candidate_name'),
+            (localStorage.getItem('user_email') || '').split('@')[0],
+          ].map((n) => (n || '').trim().toLowerCase()).filter(Boolean);
+          if (names.length) {
+            const listResponse = await apiFetch(`${apiRoot}/interview/sessions?limit=100`);
+            if (listResponse.ok) {
+              const list = await listResponse.json();
+              const mine = (list.sessions || []).find((s) =>
+                (s.status || 'in_progress') !== 'in_progress'
+                && names.includes(String(s.candidate_name || '').trim().toLowerCase()));
+              if (mine) sessionId = mine.id;
+            }
+          }
+        }
+
+        if (!sessionId) {
+          setError('No finished interview found yet. Results appear here after you complete an interview.');
           setLoading(false);
           return;
         }
-
-        const apiBase = process.env.REACT_APP_API_URL || 'http://localhost:8001';
-        const apiRoot = apiBase.replace(/\/$/, '') + '/api';
         
         const response = await apiFetch(`${apiRoot}/interview/results/${sessionId}`, {
           headers: { 'Content-Type': 'application/json' }

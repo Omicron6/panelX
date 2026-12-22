@@ -1254,6 +1254,8 @@ const Interview = () => {
     await exitFullscreen();
     if (sid) {
       sessionStorage.setItem('current_session_id', sid);
+      // Kept across tabs and logins so the Results page can always find the last interview.
+      localStorage.setItem('last_session_id', sid);
       navigate('/candidate/results', { state: { sessionId: sid, terminated: dueToViolation } });
     } else {
       navigate('/candidate/dashboard');
