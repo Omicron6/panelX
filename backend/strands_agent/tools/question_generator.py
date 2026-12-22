@@ -50,21 +50,51 @@ _CODE_SPLIT_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)
 _PADDING_RE = re.compile(r"(?<!\S)[*\-_=]{3,}(?!\S)")
 
 
+# Words that say nothing about the topic of a question.
+_STOPWORDS = set("""
+a an the and or of to in on for with without by from as at is are was be been it its this that these those
+what which who how why when where do does did can could would should will you your yourself we our i me my
+explain describe define tell discuss give provide write implement create concept purpose difference between
+importance significance role use used using usage work works working example examples simple basic main key
+some any each one two three way ways their they them there here into within about also more most other such
+please briefly short code function program question answer help helps mean means meaning type types
+""".split())
+
+
 def _tokens(text: str) -> set:
     return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
 
 
+def _content_words(text: str) -> List[str]:
+    return [w for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if w not in _STOPWORDS and len(w) > 1]
+
+
+def _bigrams(words: List[str]) -> set:
+    return {(a, b) for a, b in zip(words, words[1:])}
+
+
 def is_duplicate(text: str, asked: List[str], threshold: float = DUPLICATE_THRESHOLD) -> bool:
-    """True when `text` is the same as, or a close rephrase of, an already asked question."""
+    """True when `text` is the same as, or a close rephrase of, an already asked question.
+
+    Two checks: overall word overlap, and a shared two-word topic phrase
+    (for example "dependency injection") once filler words are removed.
+    """
     new = _tokens(text)
     if not new:
         return False
+    new_content = _content_words(text)
+    new_pairs = _bigrams(new_content)
     for previous in asked or []:
         old = _tokens(previous)
         if not old:
             continue
-        overlap = len(new & old) / len(new | old)
-        if overlap >= threshold:
+        if len(new & old) / len(new | old) >= threshold:
+            return True
+        old_content = _content_words(previous)
+        if new_pairs & _bigrams(old_content):
+            return True
+        a, b = set(new_content), set(old_content)
+        if a and b and len(a & b) / len(a | b) >= 0.6:
             return True
     return False
 
